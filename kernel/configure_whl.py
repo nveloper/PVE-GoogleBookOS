@@ -126,6 +126,11 @@ _m('DELL_LAPTOP', 'DELL_WMI', 'DELL_SMBIOS', 'DELL_WMI_DESCRIPTOR', 'THINKPAD_AC
 # has not been compiled with CONFIG_AMD_PMC", ~40% battery overnight; issue 51). Binds by ACPI id (AMDI0005..) through coldplug.
 # AMD_PMF is left out: it needs AMDTEE + AMD_SFH_HID and is not required for S0i3.
 _m('AMD_PMC')
+# Proxmox VE / QEMU-KVM guests (docs/proxmox-ve.md). The boot path (virtio PCI transport, virtio-blk/-scsi, the serial console) is built
+# in so stage0 sees the disk before any module loads; the rest is coldplugged. virtio_gpu is the no-passthrough display (SwiftShader path).
+# The installer still only targets NVMe/eMMC/SATA: give the VM an emulated NVMe or SATA disk, not virtio (see the doc).
+_y('VIRTIO_MENU', 'VIRTIO', 'VIRTIO_PCI', 'VIRTIO_BLK', 'SCSI_VIRTIO', 'HYPERVISOR_GUEST', 'PARAVIRT', 'KVM_GUEST', 'SERIAL_8250_CONSOLE')
+_m('VIRTIO_NET', 'VIRTIO_BALLOON', 'VIRTIO_INPUT', 'VIRTIO_CONSOLE', 'HW_RANDOM_VIRTIO', 'DRM_VIRTIO_GPU', 'VIRTIO_VSOCKETS')
 # Storage / card reader / webcam / ethernet
 _y('MMC', 'USB_VIDEO_CLASS')
 _m('MMC_SDHCI', 'MMC_SDHCI_PCI', 'MMC_REALTEK_PCI', 'MISC_RTSX_PCI', 'MISC_RTSX_USB', 'R8169', 'E1000E', 'IGC',

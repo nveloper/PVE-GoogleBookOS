@@ -53,6 +53,12 @@ check "nouveau only"                   1 "card0:nouveau"             "$NV"
 check "forced on Intel"                1 "card0:i915"                "$INTEL" 1
 check "disabled on AMD"                0 "card0:amdgpu"              "$AMD" 0
 check "vkms only"                      0 "card0:vkms"                ""
+# Proxmox VE / QEMU guests (docs/proxmox-ve.md)
+VIRTIO=0x1af4:0x030000; BOCHS=0x1234:0x030000
+check "PVE virtio-gpu, no passthrough" 1 "card0:virtio_gpu"          "$VIRTIO"
+check "PVE Intel iGPU passthrough"     0 "card0:i915"                "$INTEL"
+check "PVE Intel passthrough + std VGA" 0 "card0:bochs-drm card1:i915" "$BOCHS $INTEL"
+check "PVE 5600G iGPU passthrough"     1 "card0:amdgpu"              "$AMD"
 
 # enable: binds only over the exact originals, skips quietly when the stick has no files
 # runenable NAME GRALLOC LIBGBM VULKAN SW_AFTER: expected 1 = bind attempted
