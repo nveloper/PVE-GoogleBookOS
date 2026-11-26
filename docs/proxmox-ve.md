@@ -17,6 +17,9 @@
 - `kernel/configure_whl.py`의 GENERIC 테이블에 VM용 드라이버를 넣었습니다.
   - 커널 내장(`y`): virtio PCI, virtio-blk, virtio-scsi, KVM 게스트, 8250 시리얼 콘솔
   - 모듈(`m`): virtio-net, balloon, input, console, rng, **virtio-gpu**, vsock
+  - virtio PCI와 virtio-blk가 내장이 되면서 `virtio_pci*.ko`와 `virtio_blk.ko`가 더 이상 만들어지지 않으므로
+    `kernel/stage0_modules.txt`에서 뺐습니다. 이 목록에 없는 모듈이 남아 있으면 stage0 initramfs 단계가 실패합니다.
+  - AOSP 트리(1afe39edb)와 system clang 18로 `olddefconfig`를 돌려 위 심볼이 모두 요청한 값으로 남는 것을 확인했습니다 (2026-11-26).
 - **커널과 모듈을 다시 빌드해서 스틱이나 이미지에 반영해야 효과가 있습니다.** 빌드는
   `kernel/isa_emu_patch/build_generic.sh`이고, 모듈은 같은 소스 트리에서 나와야 합니다.
 - 빌드 로그의 `configure_whl.py --check` 출력에서 "generic symbols not resolved" 목록을 확인하세요.
@@ -152,11 +155,15 @@ vga: virtio
   - 2D 모드에서 SCANOUT 조합이 붙는 포맷은 XRGB8888뿐입니다. 하지만 2D 전용 resolve 함수(`0x13f78`)가
     **XRGB8888이 아닌 포맷은 SCANOUT 플래그를 떼고**(`and $~1`, `cmp $'XR24'` → `cmove`) 할당합니다.
     그래서 Android의 XBGR8888 버퍼도 dumb buffer로 **정상 할당됩니다.** gralloc은 수정할 필요가 없습니다.
-- **문제는 커널입니다.** upstream `virtio_gpu`(v6.18)의 primary plane은 XRGB8888만 받아서, drm_hwcomposer가
-  XB24 framebuffer를 만들거나 plane에 올리지 못합니다.
-  - 해결: `kernel/isa_emu_patch/virtio_gpu_xbgr.sh`가 primary plane에 XBGR8888과 ABGR8888을 추가하고,
-    이를 QEMU의 `R8G8B8X8`/`R8G8B8A8` 리소스 포맷으로 변환하게 합니다. `build_kernel.sh`의 패치 목록에 넣어 두었고,
-    커널을 다시 빌드해야 적용됩니다.
+- **커널 plane 포맷**: upstream `virtio_gpu`(v6.18)의 primary plane은 XRGB8888만 받지만, 우리가 빌드하는
+  **AOSP android17-6.18 트리에는 이미 XBGR8888/ABGR8888을 포함한 8개 포맷이 들어 있습니다** (`virtio_gpu_formats[]`와
+  `virtio_gpu_translate_format`, 2026-11-26 aosp-mirror 1afe39edb에서 확인). 그래서 커널 수정은 필요 없습니다.
+  - `kernel/isa_emu_patch/virtio_gpu_xbgr.sh`는 이 트리에서 "already in this tree"를 출력하고 아무것도 바꾸지 않습니다.
+    upstream 모양의 트리에서만 포맷을 추가합니다.
+- **색상 순서 위험 (미확인)**: 2D dumb buffer는 포맷과 상관없이 `XRGB8888`(`B8G8R8X8`) 리소스로 만들어지고,
+  blob이 아닌 scanout(`virtio_gpu_cmd_set_scanout`)은 framebuffer 포맷을 호스트에 전달하지 않습니다.
+  PVE의 `vga: virtio`는 blob이 꺼진 `virtio-vga`이므로, XB24로 그린 화면이 **빨강과 파랑이 뒤바뀌어** 보일 수 있습니다.
+  framebuffer 포맷이 전달되는 것은 blob scanout(`set_scanout_blob`)뿐입니다. 첫 부팅에서 색을 확인하세요.
 - **커서 plane**: 문제없습니다.
   - virtio 커서 plane은 ARGB8888의 64x64 버퍼만 받습니다.
   - 그런데 Intel이 아닌 소프트웨어 렌더링 모드에서는 `hook.sh`가 `ro.vendor.hwc.use_overlay_planes=false`를 설정합니다.
@@ -171,7 +178,7 @@ vga: virtio
     쓰므로 plane이 거부되지 않습니다 (HANDOFF 2026-10-19 Ryzen 3 3350U 사례). 이 줄이 빠지면 `Rejecting` → null display(검은 화면)가 됩니다.
   - `zpos`, `alpha`, `pixel blend mode`, `rotation`: virtio plane에는 하나도 없습니다. 모두 선택 속성이고, 합성된 client layer는
     회전 없음, 불투명, blend none/premult라서 검사를 통과합니다.
-  - 포맷: plane의 format 목록에 XB24가 있어야 합니다. 커널 패치가 없으면 바로 이 검사에서 실패합니다.
+  - 포맷: plane의 format 목록에 XB24가 있어야 합니다. AOSP 트리에는 이미 들어 있습니다 (위 참고).
   - modifier: minigbm dumb buffer는 LINEAR(0)이라 drm_hwcomposer가 `DRM_MODE_FB_MODIFIERS` 없이 `drmModeAddFB2`를 부릅니다.
     `virtio_gpu`는 modifier를 지원하지 않으므로 이 경로여야 합니다. `could not create drm fb -22`가 보이면 kmsg에서 원인 줄을 확인하세요.
   - 커서 plane: 커널 6.8부터 `virtio_gpu`는 `DRIVER_CURSOR_HOTSPOT` 드라이버라, `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT`을 켜지 않은

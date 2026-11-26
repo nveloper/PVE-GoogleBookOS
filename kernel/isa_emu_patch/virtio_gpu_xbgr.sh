@@ -7,6 +7,10 @@
 set -e
 cd /build/src/drivers/gpu/drm/virtio
 grep -q 'gbos: XBGR8888' virtgpu_plane.c && { echo already; exit 0; }
+# AOSP android17-6.18 (kernel/common) already lists XBGR8888/ABGR8888 in virtio_gpu_formats[] and translates them (checked at
+# 1afe39edb, 2025-11-19); only upstream-shaped trees, which offer DRM_FORMAT_HOST_XRGB8888 alone, need the edit below.
+grep -q '^	DRM_FORMAT_XBGR8888,$' virtgpu_plane.c && grep -q '^	case DRM_FORMAT_XBGR8888:$' virtgpu_plane.c \
+  && { echo "already in this tree"; exit 0; }
 python3 - virtgpu_plane.c <<'EOF'
 import sys
 p = sys.argv[1]; s = open(p).read()

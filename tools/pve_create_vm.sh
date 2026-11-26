@@ -56,6 +56,9 @@ if [ $GPU != virtio ]; then
     [ "$(cat /sys/bus/pci/devices/$FN0/device)" = 0x1638 ] || warn "$FN0 is not the 5600G Cezanne iGPU (1002:1638)"
     [ -n "$ROMFILE" ] || warn "no --romfile: the Cezanne iGPU usually needs its vBIOS (docs/proxmox-ve.md 3.B)"
     [ -z "$ROMFILE" ] || [ -f "/usr/share/kvm/$ROMFILE" ] || die "/usr/share/kvm/$ROMFILE not found"
+    [ -e "/sys/bus/pci/devices/$PCI.1" ] || die "no PCI device $PCI.1 (the iGPU's HDMI audio function)"
+    drv1=$(basename "$(readlink "/sys/bus/pci/devices/$PCI.1/driver" 2>/dev/null)" 2>/dev/null || true)
+    [ "$drv1" = vfio-pci ] || warn "$PCI.1 is bound to '${drv1:-nothing}', not vfio-pci"
   fi
 fi
 
@@ -84,11 +87,19 @@ ARGS="-device qemu-xhci,id=gbxhci -drive file=$STICK,if=none,id=gbstick,format=r
 if [ $BUS = sata ]; then
   run qm set "$VMID" --sata0 "$STORAGE:$SIZE,ssd=1,discard=on,serial=$SERIAL"
 else
-  VOL="$STORAGE:vm-$VMID-disk-1"
-  run pvesm alloc "$STORAGE" "$VMID" "vm-$VMID-disk-1" "${SIZE}G"
+  # File-based storages (dir, nfs, cifs, btrfs, ...) need the extension in the volume name; block ones (lvmthin, lvm, zfspool, rbd) must not have it.
+  STYPE=$(pvesm status --storage "$STORAGE" 2>/dev/null | awk -v s="$STORAGE" '$1 == s {print $2}')
+  [ -n "$STYPE" ] || die "storage $STORAGE not found (pvesm status)"
+  case $STYPE in
+    lvm|lvmthin|zfspool|rbd|iscsi*) VNAME=vm-$VMID-disk-1;;
+    *) VNAME=vm-$VMID-disk-1.raw;;
+  esac
+  VOL="$STORAGE:$VNAME"
+  run pvesm alloc "$STORAGE" "$VMID" "$VNAME" "${SIZE}G" --format raw
   DEV=$([ $DRY = 1 ] && echo "<path of $VOL>" || pvesm path "$VOL")
   ARGS="$ARGS -drive file=$DEV,if=none,id=gbnvme,format=raw,cache=none,aio=native -device nvme,drive=gbnvme,serial=$SERIAL"
-  warn "the NVMe disk is attached through args: PVE backups/snapshots/migration do not see it (free it with: pvesm free $VOL)"
+  warn "the NVMe disk is attached through args: PVE backups/snapshots/migration do not see it and PVE does not activate it before start (free it with: pvesm free $VOL)"
+  case $STYPE in lvm|lvmthin) warn "$STYPE: if the LV is inactive after a host reboot, the VM fails to start; activate it with: lvchange -ay $DEV";; esac
 fi
 run qm set "$VMID" --args "$ARGS"
 
@@ -97,6 +108,7 @@ cat <<EOF
 VM $VMID ($NAME) created, not started.
   GPU:      $GPU$([ $GPU != virtio ] && echo " (picture on the GPU's physical output only; plug a monitor or HDMI dummy)")
   Stick:    $STICK (USB). Log files land in gbos/logs/ inside it: read them only while the VM is OFF.
+            PVE does not manage this file: qm destroy leaves it behind (rm -r $DIR afterwards).
   Target:   $BUS disk, serial $SERIAL (type this when the installer asks).
 Start:      qm start $VMID     Serial console: qm terminal $VMID (needs console=ttyS0 in the kernel cmdline)
 EOF

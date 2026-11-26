@@ -3,7 +3,6 @@ kernel/drivers/android/tests/binder_alloc_kunit.ko
 kernel/drivers/base/regmap/regmap-kunit.ko
 kernel/drivers/base/regmap/regmap-ram.ko
 kernel/drivers/base/regmap/regmap-raw-ram.ko
-kernel/drivers/block/virtio_blk.ko
 kernel/drivers/block/zram/zram.ko
 kernel/drivers/bluetooth/btbcm.ko
 kernel/drivers/bluetooth/btintel.ko
@@ -69,9 +68,6 @@ kernel/drivers/usb/mon/usbmon.ko
 kernel/drivers/usb/serial/ftdi_sio.ko
 kernel/drivers/usb/serial/usbserial.ko
 kernel/drivers/virtio/virtio_balloon.ko
-kernel/drivers/virtio/virtio_pci.ko
-kernel/drivers/virtio/virtio_pci_legacy_dev.ko
-kernel/drivers/virtio/virtio_pci_modern_dev.ko
 kernel/fs/ext4/ext4-inode-test.ko
 kernel/fs/fat/fat_test.ko
 kernel/fs/netfs/netfs.ko
