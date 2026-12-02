@@ -161,8 +161,8 @@ if [ -z "$BUILD_TYPE" ]; then
   fi
 fi
 
-REL=https://github.com/linuxkid473/gbos-x86/releases/download/v40   # r5 = the module tree of kernel #42 (release v40: tag to be created, upload build/dl/$MODS)
-MODS=gbos86-modules-6.18.21-gbos-whl-r5.tar.xz;            MODS_SHA=67b1b97f64efc2017df685357adc1299e96b047963e3a22a3c20bd87f002db46
+REL=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/pve-modules-r6   # r6 = the module tree of kernel #66 (virtio, IPU6)
+MODS=gbos86-modules-6.18.21-gbos-whl-r6.tar.xz;            MODS_SHA=0a3e9b404158e2d71e7c3af1390c9670d0f0ab8d8654ee608d2d0efe5bcbff5d
 REL_FW=https://github.com/linuxkid473/gbos-x86/releases/download/v35
 FW=gbos86-firmware-12dfe670-sof2026.09.2-r4.tar.xz;        FW_SHA=8ad4ce620194e6555fe747bff95eb75b74c3c8f198ff7e3d5280c02f37bb1463
 # KernelSU's userspace (the kernel part is built into the kernel, see kernel/kernelsu/): the manager app and the daemon.

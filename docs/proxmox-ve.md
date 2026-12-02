@@ -20,8 +20,8 @@
   - virtio PCI와 virtio-blk가 내장이 되면서 `virtio_pci*.ko`와 `virtio_blk.ko`가 더 이상 만들어지지 않으므로
     `kernel/stage0_modules.txt`에서 뺐습니다. 이 목록에 없는 모듈이 남아 있으면 stage0 initramfs 단계가 실패합니다.
   - AOSP 트리(1afe39edb)와 system clang 18로 `olddefconfig`를 돌려 위 심볼이 모두 요청한 값으로 남는 것을 확인했습니다 (2026-11-26).
-- **커널과 모듈을 다시 빌드해서 스틱이나 이미지에 반영해야 효과가 있습니다.** 빌드는
-  `kernel/isa_emu_patch/build_generic.sh`이고, 모듈은 같은 소스 트리에서 나와야 합니다.
+- 저장소의 커널(`usb/out/BOOTX64.EFI`, #66)과 모듈 릴리스 `pve-modules-r6`에 이 설정이 들어 있습니다. `./build.sh`가 r6를 받습니다.
+  커널을 직접 다시 빌드하면 모듈도 같은 빌드에서 나와야 합니다(서명 키가 빌드마다 다름).
 - 빌드 로그의 `configure_whl.py --check` 출력에서 "generic symbols not resolved" 목록을 확인하세요.
   여기에 VIRTIO 항목이 나오면 Google 기본 config에 의존성이 빠져 있다는 뜻입니다.
 - `hook.sh`의 GPU 판단 로직은 바꿀 필요가 없었습니다. `virtio_gpu`와 `amdgpu`는 이미 "실제 GPU"로 취급돼서
