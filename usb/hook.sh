@@ -547,12 +547,30 @@ gbos_drm_setup() {
 gbos_drm_setup
 
 # Maximize CPU governor early to prevent throttling during init and software rendering
+# (A VM has no cpufreq: the unmatched glob stays literal and the failed redirect would print on the console, so test first.)
 for _g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-  echo performance > "$_g" 2>/dev/null || true
+  [ -e "$_g" ] && { echo performance > "$_g"; } 2>/dev/null || true
 done
 for _e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-  echo performance > "$_e" 2>/dev/null || true
+  [ -e "$_e" ] && { echo performance > "$_e"; } 2>/dev/null || true
 done
+
+# Virtual machine (Proxmox VE / QEMU, docs/proxmox-ve.md): never suspend to RAM. When the screen times out Android enters S3, and a
+# guest in S3 stays paused until the host resumes it (qm resume / system_wakeup); keyboard and mouse do not wake it. A kernel wakelock
+# held from here on makes every suspend attempt abort, while the screen still blanks. VM_SUSPEND=1 in gbos.cfg allows suspend again.
+if grep -m1 -qw hypervisor /proc/cpuinfo && [ "${VM_SUSPEND:-0}" != 1 ]; then
+  if echo gbos_vm_no_suspend > /sys/power/wake_lock 2>/dev/null; then log "hook: VM: system suspend blocked (wakelock gbos_vm_no_suspend)"
+  else log "hook: VM: could not take the no-suspend wakelock"; fi
+fi
+# A VM without a Bluetooth controller (no USB adapter passed through): the BT HAL fails to initialise and com.google.android.bluetooth
+# aborts ("initializationComplete: status == AidlStatus::SUCCESS") and restarts about once a minute, each time with a crash_dump.
+# Hiding the bluetooth permission features does not stop BluetoothManagerService on this build, so Bluetooth is switched off at
+# boot_completed (cmd bluetooth_manager disable persists bluetooth_on=0): from the next boot on the stack is not started at all.
+GBOS_VM_NOBT_START=
+if grep -m1 -qw hypervisor /proc/cpuinfo && ! ls /sys/class/bluetooth/hci* >/dev/null 2>&1; then
+  GBOS_VM_NOBT_START='    start gbos_vm_nobt'
+  log "hook: VM without a Bluetooth controller: Bluetooth is switched off at boot_completed"
+fi
 
 gbos_configure_boot_debug
 gbos_configure_kvm_trace
@@ -1026,6 +1044,7 @@ $GBOS_SENSOR_TRIAL_START
     start gbos_cameradiag
 $GBOS_CAMERA_CAPTURE_START
     start gbos_devname
+$GBOS_VM_NOBT_START
     start gbos_talkback
     start gbos_iptsd
     $SURFACESTART
@@ -1152,6 +1171,14 @@ service gbos_sleep_guard /system/bin/sh /postinstall/gbos/surface/sleep-guard.sh
 # from the first desktop on, without having to find the setting. Done once per /data (marker file), so turning TalkBack off in Settings
 # sticks; in live mode /data is tmpfs, so it is switched on every boot. No shell variables here: init reads $ in an .rc line as a property.
 service gbos_talkback /system/bin/sh -c "[ '$ACCESSIBILITY' = talkback ] || exit 0; [ -e /data/local/tmp/.gbos_talkback ] && exit 0; sleep 3; settings put --user 0 secure enabled_accessibility_services com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService; settings put --user 0 secure accessibility_enabled 1; settings put --user 10 secure enabled_accessibility_services com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService; settings put --user 10 secure accessibility_enabled 1; touch /data/local/tmp/.gbos_talkback"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# VM without a Bluetooth controller (see GBOS_VM_NOBT_START): switch Bluetooth off for good.
+service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings put global bluetooth_on 0"
     user root
     group root
     seclabel u:r:shell:s0

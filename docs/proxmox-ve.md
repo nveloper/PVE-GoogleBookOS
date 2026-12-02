@@ -40,6 +40,21 @@ tools/pve_create_vm.sh --vmid 211 --gpu amd    --image gbOS86-YYYYMMDD.img --pci
 tools/pve_create_vm.sh --vmid 212 --gpu virtio --image gbOS86-YYYYMMDD.img
 ```
 
+설치 이미지는 **설치할 때만** 씁니다. ISO를 계속 붙여 두고 부팅하는 구조가 아닙니다.
+
+1. 스크립트가 빈 설치 대상 디스크를 부팅 순서 1번, 이미지(가상 USB)를 그다음에 둡니다. 디스크가 비어 있으면 OVMF가
+   디스크를 건너뛰고 이미지로 부팅해서 설치기가 뜹니다.
+2. 설치가 끝나면 VM은 자기 디스크로 부팅합니다. 설치기가 ESP에 기본 경로 `EFI/BOOT/BOOTX64.EFI`를 쓰므로,
+   EFI 부팅 항목 없이도 OVMF가 디스크를 부팅합니다.
+3. VM을 끄고 `tools/pve_create_vm.sh --vmid <vmid> --detach-stick`으로 이미지를 VM에서 떼고 그 복사본을 지웁니다.
+   업데이트나 로그 회수가 필요할 때만 다시 붙입니다.
+
+QEMU(q35 + OVMF + virtio-vga, SATA 대상, 가상 USB 이미지)에서 이 흐름을 확인했습니다 (2026-12-02, KVM 없이 TCG).
+설치기 → 무결성 검증 통과 → 이미지를 뗀 상태로 디스크 부팅 → Android 부팅 완료(`sys.boot_completed=1`) → 사용자 선택 화면까지
+그려지는 것을 봤습니다. TCG는 매우 느려서 system_server가 Watchdog에 몇 번 재시작됐는데(설정 XML 파싱이 60초를 넘김),
+KVM에서는 생기지 않을 문제입니다. 또 Ubuntu 24.04의 QEMU 8.2 TCG에서는 Android init이 `std::set` 안에서 SIGSEGV로
+죽었고, QEMU 10.0에서는 같은 디스크가 정상 부팅했습니다(TCG 에뮬레이션 문제). 실제 PVE(KVM)와 패스스루는 아직 미검증입니다.
+
 손으로 설정할 때의 기준값은 아래와 같습니다.
 
 ```
@@ -54,7 +69,8 @@ sata0: <storage>:64,ssd=1,discard=on
 net0: e1000e=...,bridge=vmbr0
 audio0: device=ich9-intel-hda,driver=none
 serial0: socket
-tablet: 1
+tablet: 0
+boot: order=sata0
 ostype: l26
 ```
 
@@ -72,6 +88,14 @@ ostype: l26
   - Android는 이더넷을 그대로 인식하지만, Wi-Fi가 없다는 이유로 설정 마법사 일부가 이상하게 동작할 수 있습니다 (미검증).
 - **오디오는 `ich9-intel-hda`.** Google 오디오 HAL은 ALSA 카드 id `PCH`를 찾습니다.
   - QEMU HDA의 카드 id가 다르면 소리가 안 납니다. `audio0`의 `driver=none`은 호스트 출력이 없다는 뜻이고, 소리가 꼭 필요하지 않다면 이 항목을 빼도 됩니다.
+- **`tablet: 0`.** QEMU USB 태블릿(PVE 기본값)은 Android에서 `ROTARY_ENCODER`로 분류돼 포인터로 쓸 수 없습니다(클릭이 안 됨).
+  끄면 PS/2 마우스가 `MOUSE`로 잡혀 noVNC 콘솔에서 상대 좌표 마우스로 동작합니다. 패스스루 노드에서는 실제 USB 키보드·마우스를 넘기세요.
+- **절전(S3) 안 함.** 화면이 꺼지면 Android가 S3에 들어가는데, S3에 들어간 게스트는 키보드나 마우스로 깨어나지 않고 호스트에서
+  `qm resume`해야 합니다. 그래서 `hook.sh`가 하이퍼바이저를 감지하면 커널 wakelock(`gbos_vm_no_suspend`)을 잡아 절전을 막습니다.
+  화면 끄기는 그대로입니다. `gbos.cfg`의 `VM_SUSPEND=1`로 되돌릴 수 있습니다.
+- **블루투스 끔.** 블루투스 컨트롤러가 없는 VM에서는 블루투스 HAL 초기화가 실패해 `com.google.android.bluetooth`가 1분마다
+  abort하고 재시작합니다. `hook.sh`가 VM에 `hci` 장치가 없으면 `boot_completed` 때 블루투스를 끄고(`bluetooth_on=0`, 유지됨)
+  다음 부팅부터는 블루투스 스택이 시작되지 않습니다. USB 블루투스 어댑터를 넘기면 이 처리는 하지 않습니다.
 - **`serial0: socket`.** 로그를 보는 유일하게 편한 방법입니다. 다만 기본 cmdline은 `console=tty0`라서,
   시리얼로 보려면 커널 cmdline에 `console=ttyS0`를 추가한 별도 빌드가 필요합니다
   (`kernel/isa_emu_patch/debug_cmdline.txt` 참고). 기본 상태에서는 스틱 이미지의 `gbos/logs/boot-N/`이 증거입니다.
@@ -215,14 +239,17 @@ vga: virtio
 - **설치 이미지는 물리 USB를 쓰지 않고, 이미지 파일을 QEMU의 가상 USB 저장장치로 붙입니다.**
   - 스틱을 판별하는 로직은 USB 경로를 전제로 하고, 부팅 메뉴의 Update와 로그 저장도 같은 스틱을 씁니다.
   - 빌드한 `.img`를 노드에 raw 파일로 복사한 뒤
-    `args: -device qemu-xhci,id=gbxhci -drive file=<raw>,if=none,id=gbstick,format=raw -device usb-storage,bus=gbxhci.0,drive=gbstick,removable=on,bootindex=1`
+    `args: -device qemu-xhci,id=gbxhci -drive file=<raw>,if=none,id=gbstick,format=raw -device usb-storage,bus=gbxhci.0,drive=gbstick,removable=on,bootindex=900`
     처럼 붙입니다. `tools/pve_create_vm.sh`가 이렇게 설정합니다.
   - 이 raw 파일은 PVE가 관리하는 디스크가 아니므로 백업이나 스냅샷에 포함되지 않습니다. VM을 지우면 `/var/lib/vz/images/<VMID>/`를 직접 정리하세요.
   - 로그를 볼 때는 VM을 끈 상태에서 `losetup -fP --show <raw>`로 연결한 뒤 FAT 파티션을 마운트하고, 다 보면 `losetup -d`로 해제합니다.
   - SATA로 붙이면 설치 대상과 헷갈립니다. 시리얼을 입력하는 단계에서만 막히므로 실수할 여지가 있습니다.
 - **설치하지 않고 바로 쓰려면** looper 이미지(`./build.sh --looper`)를 같은 방식(가상 USB)으로 붙여 바로 부팅합니다.
   SATA나 virtio로 붙였을 때의 동작은 미검증입니다. 가상 USB는 디스크 속도가 느리니 `/data` 사용량이 많으면 설치형을 권장합니다.
-- 부팅 순서는 OVMF 부팅 메뉴(ESC)에서 USB를 먼저 고르면 됩니다. 설치 후에는 SATA나 NVMe를 첫 번째로 둡니다.
+- 부팅 순서: 설치 대상 디스크가 1번(`boot: order=sata0`, NVMe는 `bootindex=1`), 이미지는 `bootindex=900`입니다.
+  빈 디스크는 OVMF가 건너뛰므로 첫 부팅만 설치기로 갑니다. 설치된 디스크가 있는데 설치기(Update 등)를 띄우려면 OVMF 부팅 메뉴(ESC)에서 USB를 고르세요.
+- 설치기 목록에는 이미지(가상 USB)도 나옵니다. 듀얼부트용으로 스틱의 빈 공간에 설치하는 기능 때문이고, 스틱 전체를 지우는 클린 설치는
+  설치기가 막습니다. 질문 없이 진행하려면 이미지의 `gbos.cfg`에 `INSTALL_DISK=sda`(NVMe는 `nvme0n1`)를 넣으세요.
 - 백업과 스냅샷
   - 패스스루 VM은 RAM 상태를 포함하는 스냅샷이 안 됩니다. 디스크 스냅샷은 VM을 끈 상태에서만 하세요.
   - `/data`는 Android FBE(파일 단위 암호화)로 암호화됩니다. 디스크를 다른 VM에 붙여도 내용은 못 읽습니다.
