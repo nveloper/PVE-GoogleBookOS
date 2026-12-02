@@ -2,7 +2,7 @@
 # Build soft_gk inside the gbos-kbuild image (Android clang, no NDK): links against the image's
 # own libraries in libs/ (system/lib64, plus libc/libdl from the runtime APEX).
 set -e
-C=/build/inputs/clang-r584948c
+C=/build/inputs/clang-r584948b
 cd /host/gatekeeper
 $C/bin/clang-22 --target=x86_64-linux-android36 -O2 -fPIE -fno-stack-protector -ffreestanding \
   -fvisibility=hidden -Wall -Wextra -Werror -c soft_gk.c -o soft_gk.o

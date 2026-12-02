@@ -49,7 +49,9 @@ esac
 
 U=${GBOS_USB_SOURCE:-$ROOT/usb}
 P=$ROOT/lapis/parts
-(
+# The Latitude 7320 camera payload (IPU6 modules + firmware) is only checked when the image ships the camera bridge
+# (GBOS_IPU6_CAMERA_BRIDGE=1, the same switch that installs it below).
+[ "${GBOS_IPU6_CAMERA_BRIDGE:-0}" != 1 ] || (
   CAMERA_CONFIG=$(mktemp)
   trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
   KREL=$(grep -a -m1 -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*-gbos-whl+\{0,1\} (' "$U/out/BOOTX64.EFI" 2>/dev/null | sed 's/ ($//')

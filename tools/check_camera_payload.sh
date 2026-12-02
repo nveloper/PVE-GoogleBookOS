@@ -26,6 +26,7 @@ if [ ! -f "$MODDIR/modules.dep" ]; then
 fi
 
 missing=0
+fwmissing=0
 for setting in \
     CONFIG_MEDIA_PCI_SUPPORT=y \
     CONFIG_IPU_BRIDGE=m \
@@ -86,8 +87,8 @@ done
 
 FW=$USB/firmware/intel/ipu/ipu6_fw.bin
 if [ ! -f "$FW" ]; then
-    echo "camera payload: missing $FW (run tools/fetch_firmware.sh)" >&2
-    missing=1
+    echo "camera payload: missing $FW (build.sh fetches it; or run tools/fetch_firmware.sh)" >&2
+    fwmissing=1
 else
     if command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum "$FW" | awk '{print $1}')
@@ -99,12 +100,15 @@ else
     fi
     if [ "$actual" != "$IPU6_FW_SHA256" ]; then
         echo "camera payload: $FW does not match the pinned Intel firmware SHA-256" >&2
-        missing=1
+        fwmissing=1
     fi
 fi
 
+# Only the kernel-side checks (config, module aliases, module files) point at a kernel rebuild; the firmware has its own message.
 if [ "$missing" -ne 0 ]; then
     echo "camera payload: rebuild the kernel with sh kernel/build_kernel.sh before creating an image" >&2
+fi
+if [ "$missing" -ne 0 ] || [ "$fwmissing" -ne 0 ]; then
     exit 1
 fi
 

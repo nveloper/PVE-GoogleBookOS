@@ -214,6 +214,7 @@ have_parts || NEED="$NEED\n  - Google's recovery image: $GOOGLE (7.7 GB, from dl
 [ -x kernel/out/busybox ] || NEED="$NEED\n  - busybox-static from Debian via docker (about 1 MB)"
 have_mods || NEED="$NEED\n  - $MODS (14 MB, from this project's GitHub release)"
 [ -f usb/firmware/rtl_nic/rtl8168h-2.fw ] || NEED="$NEED\n  - $FW (70 MB, from this project's GitHub release)"
+[ "${GBOS_IPU6_CAMERA_BRIDGE:-1}" != 1 ] || [ -f usb/firmware/intel/ipu/ipu6_fw.bin ] || NEED="$NEED\n  - ipu6_fw.bin + LICENSE (Latitude 7320 cameras, about 1 MB, from Intel's ipu6-camera-bins on GitHub)"
 have_swr || NEED="$NEED\n  - $SWR (software GPU driver for AMD graphics, 6 MB, from this project's GitHub release)"
 have_ksu || NEED="$NEED\n  - $KSU_APK + $KSUD (19 MB, from the KernelSU release on GitHub)"
 if [ -z "$NEED" ]; then say "everything is already downloaded"; else
@@ -240,13 +241,6 @@ else echo "Latitude 7320 cameras: off (GBOS_IPU6_CAMERA_BRIDGE=0)."; fi
 
 FREE_KB=$(df -k . | awk 'NR==2{print $4}'); [ "$FREE_KB" -gt 36000000 ] || printf '\nWARNING: only %d GB free here; about 35 GB are needed.\n' $((FREE_KB / 1000000))
 [ $DRY = 1 ] && { echo "(dry run: nothing changed)"; exit 0; }
-(
-  CAMERA_CONFIG=$(mktemp)
-  trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
-  python3 tools/extract_ikconfig.py usb/out/BOOTX64.EFI > "$CAMERA_CONFIG" ||
-    die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
-  sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
-)
 if [ -n "$NEED" ] && [ $YES = 0 ]; then printf '\nContinue? [y/N] '; read -r a; case $a in y|Y|yes) ;; *) exit 1;; esac; fi
 
 if ! have_parts; then
@@ -273,6 +267,24 @@ else say "3/4 kernel modules: present"; fi
 if [ ! -f usb/firmware/rtl_nic/rtl8168h-2.fw ]; then
   fetch "$REL_FW/$FW" "build/dl/$FW" "$FW_SHA"; tar -xJf "build/dl/$FW" -C usb
 else say "    firmware: present"; fi
+# Latitude 7320 cameras (GBOS_IPU6_CAMERA_BRIDGE=1): Intel's IPU6 firmware is not in the firmware bundle; it comes from
+# ipu6-camera-bins at the commit tools/fetch_firmware.sh pins. The payload check needs the firmware and this kernel's module tree,
+# so it runs here, after both are in place, and only when the cameras are on.
+if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
+  if [ ! -f usb/firmware/intel/ipu/ipu6_fw.bin ]; then
+    eval "$(grep -E '^IPU6_(BINS_COMMIT|FW_SHA256|LICENSE_SHA256)=' tools/fetch_firmware.sh)"
+    IPU6_RAW=https://raw.githubusercontent.com/intel/ipu6-camera-bins/$IPU6_BINS_COMMIT
+    fetch "$IPU6_RAW/lib/firmware/intel/ipu/ipu6_fw.bin" usb/firmware/intel/ipu/ipu6_fw.bin "$IPU6_FW_SHA256"
+    [ -f usb/firmware/intel/ipu/LICENSE ] || fetch "$IPU6_RAW/LICENSE" usb/firmware/intel/ipu/LICENSE "$IPU6_LICENSE_SHA256"
+  else say "    IPU6 camera firmware: present"; fi
+  (
+    CAMERA_CONFIG=$(mktemp)
+    trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
+    python3 tools/extract_ikconfig.py usb/out/BOOTX64.EFI > "$CAMERA_CONFIG" ||
+      die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
+    sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
+  ) || die "the Latitude 7320 camera payload is incomplete (above); GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without the cameras"
+fi
 if ! have_swr; then
   # Only AMD laptops need it: a failed download is a warning, not the end of the build (Intel images are complete without it).
   if ( fetch "$REL_SWR/$SWR" "build/dl/$SWR" "$SWR_SHA" ) && tar -xJf "build/dl/$SWR" -C usb; then :
