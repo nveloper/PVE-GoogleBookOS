@@ -5,10 +5,10 @@
 #
 # With options:  bash -c "$(curl -fsSL URL)" _ --vmid 210 --storage local-lvm
 #   --vmid N          VM number (default: the next free one)
-#   --storage NAME    storage for the VM's disks (default: local-lvm, else the one with the most free space)
+#   --storage NAME    storage for the VM's disks (asked when not given; default: local-lvm, else the one with the most free space)
 #   --workdir DIR     where to build and keep the installer stick (default: the local directory with the most free space;
 #                     when none has 13 GB free, a temporary disk on --storage is used instead)
-#   --disk-size GB (64)  --cores N (6)  --memory MB (8192)  --bridge vmbr0  --name NAME
+#   --disk-size GB (asked; 64)  --cores N (6)  --memory MB (8192)  --bridge vmbr0  --name NAME
 #   --ref REF         branch or tag of the repository (main)
 #   -y                don't ask
 #   --detach VMID     after the install: remove the installer stick from the (stopped) VM and free its space
@@ -20,7 +20,7 @@ set -euo pipefail
 
 REPO=https://github.com/nveloper/PVE-GoogleBookOS
 NEED_GB=13
-VMID= STORAGE= WORKDIR= SIZE=64 CORES=6 MEM=8192 BRIDGE=vmbr0 NAME= REF=main YES=0 DETACH= BUILD_ONLY=
+VMID= STORAGE= WORKDIR= SIZE= CORES=6 MEM=8192 BRIDGE=vmbr0 NAME= REF=main YES=0 DETACH= BUILD_ONLY=
 W= WORKVOL= STICKVOL= MNT= LINK= DONE=0 CREATED=0 STICK=
 
 say() { printf '\n== %s\n' "$*"; }
@@ -188,13 +188,37 @@ main() {
   case $(pveversion 2>/dev/null) in pve-manager/[1-8].*) die "Proxmox VE 9 or newer is needed (busybox)";; esac
   grep -m1 -qw avx2 /proc/cpuinfo || die "this CPU has no AVX2: Google's OS cannot run"
 
+  if [ $YES = 0 ]; then { exec 3</dev/tty; } 2>/dev/null || die "no terminal: add -y"; fi
   [ -n "$VMID" ] || VMID=$(pvesh get /cluster/nextid)
   [[ $VMID =~ ^[0-9]+$ ]] || die "bad VM number: $VMID"
   if [ -e "/etc/pve/qemu-server/$VMID.conf" ] || ls /etc/pve/nodes/*/{qemu-server,lxc}/"$VMID.conf" >/dev/null 2>&1; then die "VM $VMID already exists"; fi
   local st; st=$(pvesm status --content images | awk 'NR > 1 && $3 == "active" {print $1, $2, int($6 / 1048576)}')
+  [ -n "$st" ] || die "no active storage for VM disks (pvesm status)"
+  local a i
   if [ -z "$STORAGE" ]; then
-    if grep -q '^local-lvm ' <<<"$st"; then STORAGE=local-lvm; else STORAGE=$(sort -k3 -n -r <<<"$st" | head -1 | cut -d' ' -f1); fi
+    local def; if grep -q '^local-lvm ' <<<"$st"; then def=local-lvm; else def=$(sort -k3 -n -r <<<"$st" | head -1 | cut -d' ' -f1); fi
+    if [ $YES = 0 ] && [ "$(wc -l <<<"$st")" -gt 1 ]; then
+      printf '\nStorage for the VM disk:\n'
+      awk -v d="$def" '{printf "  %d) %-16s %-8s %6d GB free%s\n", NR, $1, $2, $3, $1 == d ? "   [default]" : ""}' <<<"$st"
+      while :; do
+        read -r -p "Number [default: $def]: " a <&3 || die "no terminal: add -y"
+        [ -n "$a" ] || { STORAGE=$def; break; }
+        i=; if [[ $a =~ ^[0-9]{1,3}$ ]]; then i=$(awk -v n="$((10#$a))" 'NR == n {print $1}' <<<"$st"); fi
+        [ -z "$i" ] || { STORAGE=$i; break; }
+        echo "  Type one of the numbers above."
+      done
+    else STORAGE=$def; fi
   fi
+  if [ -z "$SIZE" ] && [ $YES = 0 ]; then
+    while :; do
+      read -r -p "VM disk size in GB [default: 64]: " SIZE <&3 || die "no terminal: add -y"
+      SIZE=${SIZE:-64}
+      if [[ $SIZE =~ ^[1-9][0-9]{0,4}$ ]] && [ "$SIZE" -ge 32 ]; then break; fi
+      echo "  Type a number of 32 or more."
+    done
+  fi
+  SIZE=${SIZE:-64}
+  [[ $SIZE =~ ^[1-9][0-9]{0,4}$ ]] || die "bad disk size: $SIZE"
   local type sfree; read -r _ type sfree < <(grep "^$STORAGE " <<<"$st") || die "no active storage '$STORAGE' for VM disks (pvesm status)"
 
   local dest=/var/lib/vz/images/$VMID
@@ -219,7 +243,7 @@ main() {
   Download     about 8 GB (Google's OS image from dl.google.com, the rest from GitHub)
 INFO
   if [ $YES = 0 ]; then
-    local a; read -r -p "Continue? [y/N] " a </dev/tty || die "no terminal: add -y"
+    read -r -p "Continue? [y/N] " a <&3 || die "no terminal: add -y"
     case $a in y|Y|yes) ;; *) exit 1;; esac
   fi
 
