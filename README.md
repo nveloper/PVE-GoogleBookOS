@@ -1,98 +1,100 @@
 # PVE-GoogleBookOS
 
-Google의 **Googlebook OS**(Android 데스크톱, `lapis` 빌드)를 **Proxmox VE 가상머신**에서 돌리기 위한 프로젝트입니다.
-일반 x86 노트북용 gbOS86에서 출발했으며, 노트북 부팅 코드도 그대로 들어 있습니다.
+**English** | [한국어](README.ko.md)
 
-Google과 무관한 독립 프로젝트입니다. OS 이미지는 저장소에 없고, 빌드할 때 Google의 공개 복구 이미지를 내려받습니다.
-`usb/patched/`와 `usb/libkm_compat.so`는 Google 라이브러리를 수정한 파일이며 Google의 조건이 적용됩니다.
+Run Google's **Googlebook OS** (the `lapis` Android desktop build) in a **Proxmox VE virtual machine**.
+Derived from gbOS86, which targets ordinary x86 laptops; the laptop boot code is still included.
 
-## 현재 상태 (2026-12-03, 커널 #68, 모듈 r7)
+This is an independent project, not affiliated with Google. The OS image is not in this repository: the build downloads
+Google's public recovery image. `usb/patched/` and `usb/libkm_compat.so` are modified Google libraries; Google's terms apply to them.
 
-| 항목 | 상태 |
+## Status (2026-12-03, kernel #68, modules r7)
+
+| Item | Status |
 |---|---|
-| PVE 9.2.3 라이브 부팅 (`vga: virtio`) | 확인 |
-| 웹 콘솔 색상 | 확인 (빨강·파랑 뒤바뀜 해결) |
-| 화면 자동 꺼짐 방지 | 확인 |
-| 웹 콘솔 마우스 | 동작하지만 상대 좌표 (커서가 어긋남) |
-| 화면 속도 | CPU 렌더링이라 느림 |
-| 가상 디스크에 설치 후 부팅 | QEMU에서만 확인, 실제 PVE는 미확인 |
-| Intel·AMD GPU 패스스루, GVT-g | 미확인 |
-| 실제 노트북에서 커널 #68 | 미확인 (이전 커널 결과: [노트북 목록](docs/details.md#tested-laptops)) |
+| Live boot on PVE 9.2.3 (`vga: virtio`) | Confirmed |
+| Web console colours | Confirmed (red/blue swap fixed) |
+| Screen stays on | Confirmed |
+| Web console mouse | Works, but relative (the cursor drifts) |
+| Display speed | Slow: CPU rendering |
+| Boot after installing to the virtual disk | QEMU only; not confirmed on PVE |
+| Intel/AMD GPU passthrough, GVT-g | Not confirmed |
+| Kernel #68 on a real laptop | Not confirmed (earlier kernels: [laptop list](docs/details.md#tested-laptops)) |
 
-## 필요한 것
+## Requirements
 
-- **PVE 노드:** AVX2를 지원하는 CPU, UEFI(OVMF), Secure Boot 끔, VM 메모리 8 GB 이상
-- **노드 디스크:** `/root`와 `/var/lib/vz`에 이미지와 그 복사본을 합쳐 **약 14 GB**, VM 디스크용 저장소 64 GB
-- **빌드 컴퓨터:** macOS 또는 Linux, Docker, Python 3, 여유 공간 약 35 GB
+- **PVE node:** a CPU with AVX2, UEFI (OVMF), Secure Boot off, at least 8 GB of VM memory
+- **Node disk:** **about 14 GB** in `/root` and `/var/lib/vz` for the image and its copy, plus 64 GB of storage for the VM disk
+- **Build computer:** macOS or Linux, Docker, Python 3, about 35 GB free
 
-## 설치
+## Install
 
-### 1. 이미지 빌드
+### 1. Build the image
 
 ```sh
 git clone https://github.com/nveloper/PVE-GoogleBookOS && cd PVE-GoogleBookOS
 ./build.sh --standard
 ```
 
-결과는 `dist/gbOS86-YYYYMMDD.img`입니다.
+The result is `dist/gbOS86-YYYYMMDD.img`.
 
-- 지문 HAL 단계에서 `gbos-erofs`, `gbos-kbuild`, `gbos-ksrc`가 없다며 멈추면 먼저 준비하세요. 내려받는 양이 수 GB입니다.
+- If the fingerprint HAL step stops because `gbos-erofs`, `gbos-kbuild` or `gbos-ksrc` is missing, prepare them first (several GB of downloads):
   ```sh
   docker build -t gbos-erofs tools/erofs-docker
   docker build -t gbos-kbuild kernel/docker
   sh kernel/fetch_kernel_sources.sh
   ```
-- macOS에서 colima를 쓰고 저장소가 홈 폴더 밖에 있으면 `colima start --mount 경로:w`로 공유해야 합니다.
-- 예전 `usb/modules`가 있으면 지우고 빌드하세요. 커널과 모듈은 같은 빌드여야 합니다.
+- With colima on macOS, a checkout outside your home folder must be shared: `colima start --mount PATH:w`.
+- Delete an older `usb/modules` before building. The kernel and modules must come from the same build.
 
-### 2. PVE로 복사 (빌드 컴퓨터)
+### 2. Copy to PVE (build computer)
 
 ```sh
-scp dist/gbOS86-YYYYMMDD.img tools/pve_create_vm.sh root@노드IP:/root/
+scp dist/gbOS86-YYYYMMDD.img tools/pve_create_vm.sh root@NODE_IP:/root/
 ```
 
-### 3. VM 만들고 켜기 (PVE 노드)
+### 3. Create and start the VM (PVE node)
 
 ```sh
 bash /root/pve_create_vm.sh --vmid 212 --gpu virtio --image /root/gbOS86-YYYYMMDD.img
 qm start 212
 ```
 
-웹 UI의 **Console**에서 라이브(1) 또는 설치(2)를 고릅니다. 라이브는 끄면 데이터가 사라집니다.
-설치할 때 묻는 시리얼은 `GBOSVM212`(VM 번호에 따라 다름)입니다.
+In the web UI's **Console**, choose live (1) or install (2). Live data is lost at power-off.
+The installer asks for the disk serial: `GBOSVM212` (it follows the VM ID).
 
-### 4. 설치한 뒤 이미지 떼기
+### 4. Detach the image after installing
 
-VM을 끄고 실행합니다.
+Shut the VM down, then run:
 
 ```sh
 bash /root/pve_create_vm.sh --vmid 212 --detach-stick
 ```
 
-## VM 설정 (`gbos.cfg`)
+## VM settings (`gbos.cfg`)
 
-| 설정 | 뜻 |
+| Setting | Meaning |
 |---|---|
-| `VIRTIO_XBGR=0` | virtio 화면의 색 순서 보정을 끔 |
-| `VM_SCREEN_OFF=1` | Android의 화면 자동 꺼짐을 그대로 둠 |
-| `VM_SUSPEND=1` | VM 절전 허용 |
-| `RESOLUTION=1280x720` | 해상도를 낮춰 CPU 부담을 줄임 |
+| `VIRTIO_XBGR=0` | Turn off the virtio colour-order fix |
+| `VM_SCREEN_OFF=1` | Keep Android's automatic screen-off |
+| `VM_SUSPEND=1` | Allow the VM to suspend |
+| `RESOLUTION=1280x720` | Lower the resolution to reduce CPU load |
 
-## 주의
+## Warnings
 
-- 설치는 대상 디스크를 **전부 지울 수 있습니다.** 실제 PC에서는 라이브로 먼저 확인하세요.
-- SELinux는 permissive이고 보안 서비스는 소프트웨어 대체품입니다. 안전한 기기로 여기지 마세요.
+- Installing can **erase the whole target disk**. On a real PC, try live mode first.
+- SELinux is permissive and the security services are software stand-ins. Do not treat this as a secure device.
 
-## 문서
+## Documentation
 
-| 문서 | 내용 |
+| Document | Contents |
 |---|---|
-| [docs/proxmox-ve.md](docs/proxmox-ve.md) | PVE 설정, GPU 패스스루, 문제 해결 |
-| [docs/details.md](docs/details.md) | 동작 원리, 노트북, 디스크 설치, 처음부터 빌드 |
-| [docs/system-update.md](docs/system-update.md) | 시스템 업데이트 |
-| [porting.md](porting.md) | 새 Google 빌드로 옮기기 |
-| [HANDOFF.md](HANDOFF.md) | 작업 기록 |
+| [docs/proxmox-ve.md](docs/proxmox-ve.md) | PVE settings, GPU passthrough, troubleshooting (Korean) |
+| [docs/details.md](docs/details.md) | How it works, laptops, disk install, building from scratch |
+| [docs/system-update.md](docs/system-update.md) | System updates |
+| [porting.md](porting.md) | Moving to a new Google build |
+| [HANDOFF.md](HANDOFF.md) | Engineering log |
 
-## 출처
+## Origin
 
-[gbos-x86](https://github.com/linuxkid473/gbos-x86)(gbOS86)에서 파생했습니다.
+Derived from [gbos-x86](https://github.com/linuxkid473/gbos-x86) (gbOS86).
