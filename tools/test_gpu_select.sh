@@ -123,4 +123,16 @@ else
   echo "FAIL build.prop Intel has unexpected default_composition_pixel_format"; cat "$T/out.prop"; fails=$((fails+1))
 fi
 bp "Intel (stock, unchanged)" 0 true
+# virtio-gpu R/B order: decided from the virtio bus (the DRM card's own driver link says virtio-pci), never for real GPUs.
+sed -n '/^gbos_virtio_gpu_xbgr() {/,/^}/p' "$HOOK" > "$T/xbgr.sh"; . "$T/xbgr.sh"
+xb() { # name bound(0/1) VIRTIO_XBGR expected
+  n=$((n+1)); rm -rf "$T/vsys"; mkdir -p "$T/vsys/bus/virtio/drivers/virtio_gpu" "$T/vsys/module/virtio_gpu/parameters"
+  echo N > "$T/vsys/module/virtio_gpu/parameters/dumb_xbgr"; [ $2 = 1 ] && mkdir "$T/vsys/bus/virtio/drivers/virtio_gpu/virtio0"
+  ( SYSFS=$T/vsys; VIRTIO_XBGR=$3; gbos_virtio_gpu_xbgr ) >/dev/null 2>&1
+  r=$(cat "$T/vsys/module/virtio_gpu/parameters/dumb_xbgr")
+  if [ "$r" = "$4" ]; then echo "ok   dumb_xbgr: $1 -> $r"; else echo "FAIL dumb_xbgr: $1: got $r"; fails=$((fails+1)); fi
+}
+xb "virtio_gpu bound" 1 1 1
+xb "VIRTIO_XBGR=0" 1 0 N
+xb "virtio_gpu not bound (real GPU)" 0 1 N
 [ $fails = 0 ] && echo "GPU_SELECT_TEST_PASS ($n checks)" || { echo "$fails FAILED"; exit 1; }

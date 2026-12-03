@@ -512,6 +512,21 @@ gbos_gpu_enable() {
 # Let the DRM driver (amdgpu probes for several seconds and loads ~20 firmware files) finish before deciding.
 gbos_gpu_decide ${GPU_WAIT:-25}
 [ "$GPU_SW" = 1 ] && gbos_gpu_enable
+# virtio-gpu without blob (Proxmox VE `vga: virtio`): the kernel creates every dumb buffer as an XRGB8888 (B,G,R,X) host resource and
+# the non-blob scanout never passes the framebuffer format, so Android's XBGR8888 (R,G,B,X) frames show red and blue swapped
+# (PVE 9.2.3, VM 107, 2026-12-03). The gbOS kernel's virtio_gpu.dumb_xbgr (kernel/isa_emu_patch/virtio_gpu_dumb_xbgr.sh) makes later
+# dumb buffers R8G8B8X8 resources instead. Only virtio_gpu reads it, so real GPUs (i915, xe, amdgpu) are unaffected. VIRTIO_XBGR=0 opts out.
+# Asked of the virtio bus, not of $real: virtio_gpu registers its DRM card under the PCI parent, so card*/device/driver is "virtio-pci".
+gbos_virtio_gpu_xbgr() {
+  for _v in ${SYSFS:-/sys}/bus/virtio/drivers/virtio_gpu/virtio[0-9]*; do
+    [ -e "$_v" ] || continue
+    _p=${SYSFS:-/sys}/module/virtio_gpu/parameters/dumb_xbgr
+    if [ "${VIRTIO_XBGR:-1}" = 1 ] && [ -e "$_p" ] && echo 1 > "$_p"; then log "hook: virtio_gpu: dumb buffers R8G8B8X8 (dumb_xbgr=$(cat "$_p"))"
+    else log "hook: virtio_gpu: dumb_xbgr not set (VIRTIO_XBGR=${VIRTIO_XBGR:-1}, parameter $([ -e "$_p" ] && echo present || echo missing))"; fi
+    return 0
+  done
+}
+gbos_virtio_gpu_xbgr
 
 # Set up DRM device nodes cleanly before switch_root
 gbos_drm_setup() {
@@ -557,7 +572,7 @@ done
 
 # Virtual machine (Proxmox VE / QEMU, docs/proxmox-ve.md): never suspend to RAM. When the screen times out Android enters S3, and a
 # guest in S3 stays paused until the host resumes it (qm resume / system_wakeup); keyboard and mouse do not wake it. A kernel wakelock
-# held from here on makes every suspend attempt abort, while the screen still blanks. VM_SUSPEND=1 in gbos.cfg allows suspend again.
+# held from here on makes every suspend attempt abort (screen-off: see GBOS_VM_SCREEN_START). VM_SUSPEND=1 in gbos.cfg allows suspend again.
 if grep -m1 -qw hypervisor /proc/cpuinfo && [ "${VM_SUSPEND:-0}" != 1 ]; then
   if echo gbos_vm_no_suspend > /sys/power/wake_lock 2>/dev/null; then log "hook: VM: system suspend blocked (wakelock gbos_vm_no_suspend)"
   else log "hook: VM: could not take the no-suspend wakelock"; fi
@@ -570,6 +585,15 @@ GBOS_VM_NOBT_START=
 if grep -m1 -qw hypervisor /proc/cpuinfo && ! ls /sys/class/bluetooth/hci* >/dev/null 2>&1; then
   GBOS_VM_NOBT_START='    start gbos_vm_nobt'
   log "hook: VM without a Bluetooth controller: Bluetooth is switched off at boot_completed"
+fi
+
+# Virtual machine: the screen timeout switches the virtual display off and the console only shows QEMU's "Display output is not active."
+# There is no panel to save, so the timeout is set to the maximum at boot_completed, once per /data (a later change in Settings sticks;
+# live /data is empty on every boot). VM_SCREEN_OFF=1 in gbos.cfg keeps Android's own timeout.
+GBOS_VM_SCREEN_START=
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_SCREEN_OFF:-0}" != 1 ]; then
+  GBOS_VM_SCREEN_START='    start gbos_vm_screen'
+  log "hook: VM: screen timeout raised to the maximum at boot_completed (VM_SCREEN_OFF=1 keeps Android's)"
 fi
 
 gbos_configure_boot_debug
@@ -1045,6 +1069,7 @@ $GBOS_SENSOR_TRIAL_START
 $GBOS_CAMERA_CAPTURE_START
     start gbos_devname
 $GBOS_VM_NOBT_START
+$GBOS_VM_SCREEN_START
     start gbos_talkback
     start gbos_iptsd
     $SURFACESTART
@@ -1179,6 +1204,14 @@ service gbos_talkback /system/bin/sh -c "[ '$ACCESSIBILITY' = talkback ] || exit
 
 # VM without a Bluetooth controller (see GBOS_VM_NOBT_START): switch Bluetooth off for good.
 service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings put global bluetooth_on 0"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# VM: no automatic screen-off (see GBOS_VM_SCREEN_START). Users 0 and 10, as gbos_skip_setup. No shell variables: init expands them.
+service gbos_vm_screen /system/bin/sh -c "[ -e /data/local/tmp/.gbos_vm_screen ] && exit 0; sleep 3; settings put --user 10 system screen_off_timeout 2147483647; settings put --user 0 system screen_off_timeout 2147483647 && touch /data/local/tmp/.gbos_vm_screen"
     user root
     group root
     seclabel u:r:shell:s0

@@ -1,8 +1,8 @@
 # gbOS86을 Proxmox VE VM으로 돌리기
 
-상태 (2026-11-25): **아직 실제 PVE에서 부팅해 본 적이 없는 설계 명세**입니다. 근거는 이 저장소의 코드(`usb/hook.sh`,
-`usb/install.sh`, `kernel/configure_whl.py`)와 QEMU 테스트입니다. 처음 부팅하면 이 문서를 결과에 맞게 고치고,
-`HANDOFF.md`에 날짜를 붙여 기록하세요.
+상태 (2026-12-03): **C(virtio-gpu + SwiftShader) 노드는 실제 PVE 9.2.3(i9-10900K, KVM)에서 라이브 부팅해 데스크톱까지 확인했습니다.**
+색 정상 표시도 커널 #68과 `virtio_gpu.dumb_xbgr`로 확인했습니다. A·B(GPU 패스스루)와 디스크 설치 후 부팅은 실제 PVE에서 아직 시험하지 않았습니다.
+결과가 나오면 이 문서를 고치고 `HANDOFF.md`에 날짜를 붙여 기록하세요.
 
 대상 노드는 두 종류입니다.
 
@@ -92,14 +92,15 @@ ostype: l26
   끄면 PS/2 마우스가 `MOUSE`로 잡혀 noVNC 콘솔에서 상대 좌표 마우스로 동작합니다. 패스스루 노드에서는 실제 USB 키보드·마우스를 넘기세요.
 - **절전(S3) 안 함.** 화면이 꺼지면 Android가 S3에 들어가는데, S3에 들어간 게스트는 키보드나 마우스로 깨어나지 않고 호스트에서
   `qm resume`해야 합니다. 그래서 `hook.sh`가 하이퍼바이저를 감지하면 커널 wakelock(`gbos_vm_no_suspend`)을 잡아 절전을 막습니다.
-  화면 끄기는 그대로입니다. `gbos.cfg`의 `VM_SUSPEND=1`로 되돌릴 수 있습니다.
+  `gbos.cfg`의 `VM_SUSPEND=1`로 되돌릴 수 있습니다.
+- **화면 자동 꺼짐 안 함.** 게스트가 출력을 끄면 콘솔에 QEMU의 "Display output is not active."가 나옵니다(커널 #68, QEMU 10.0에서 재현).
+  `hook.sh`가 VM에서 화면 시간 제한을 최대로 바꿉니다(`/data`마다 한 번, `VM_SCREEN_OFF=1`이면 안 함). 실제 VM에서는 미확인입니다.
 - **블루투스 끔.** 블루투스 컨트롤러가 없는 VM에서는 블루투스 HAL 초기화가 실패해 `com.google.android.bluetooth`가 1분마다
   abort하고 재시작합니다. `hook.sh`가 VM에 `hci` 장치가 없으면 `boot_completed` 때 블루투스를 끄고(`bluetooth_on=0`, 유지됨)
   다음 부팅부터는 블루투스 스택이 시작되지 않습니다. USB 블루투스 어댑터를 넘기면 이 처리는 하지 않습니다.
 - **`serial0: socket`.** 로그를 보는 유일하게 편한 방법입니다. 다만 기본 cmdline은 `console=tty0`라서,
   시리얼로 보려면 커널 cmdline에 `console=ttyS0`를 추가한 별도 빌드가 필요합니다
   (`kernel/isa_emu_patch/debug_cmdline.txt` 참고). 기본 상태에서는 스틱 이미지의 `gbos/logs/boot-N/`이 증거입니다.
-- **`tablet: 1`.** USB 태블릿 마우스를 붙여 절대좌표로 커서를 맞춥니다.
 
 ## 3. 노드별 GPU 설정
 
@@ -184,10 +185,11 @@ vga: virtio
   `virtio_gpu_translate_format`, 2026-11-26 aosp-mirror 1afe39edb에서 확인). 그래서 커널 수정은 필요 없습니다.
   - `kernel/isa_emu_patch/virtio_gpu_xbgr.sh`는 이 트리에서 "already in this tree"를 출력하고 아무것도 바꾸지 않습니다.
     upstream 모양의 트리에서만 포맷을 추가합니다.
-- **색상 순서 위험 (미확인)**: 2D dumb buffer는 포맷과 상관없이 `XRGB8888`(`B8G8R8X8`) 리소스로 만들어지고,
-  blob이 아닌 scanout(`virtio_gpu_cmd_set_scanout`)은 framebuffer 포맷을 호스트에 전달하지 않습니다.
-  PVE의 `vga: virtio`는 blob이 꺼진 `virtio-vga`이므로, XB24로 그린 화면이 **빨강과 파랑이 뒤바뀌어** 보일 수 있습니다.
-  framebuffer 포맷이 전달되는 것은 blob scanout(`set_scanout_blob`)뿐입니다. 첫 부팅에서 색을 확인하세요.
+- **빨강·파랑 뒤바뀜 (PVE 9.2.3에서 확인, 커널 #68에서 해결)**: dumb buffer는 항상 `B8G8R8X8` 호스트 리소스로 만들어지고, blob이 아닌
+  scanout은 framebuffer 포맷을 전달하지 않아 XB24 화면의 R/B가 바뀝니다. `kernel/isa_emu_patch/virtio_gpu_dumb_xbgr.sh`가
+  `virtio_gpu.dumb_xbgr`를 추가하고 `hook.sh`가 켭니다(`VIRTIO_XBGR=0`이면 안 함).
+  - virtio_gpu의 DRM 카드는 PCI 부모 아래에 등록되어 `card*/device/driver`가 `virtio-pci`입니다. 그래서 virtio 버스를 보고 판별합니다.
+  - **저장소의 EFI(#66)와 모듈 릴리스 r6에는 아직 없습니다.** `kernel/build_kernel.sh`로 커널과 모듈을 함께 빌드해야 합니다.
 - **커서 plane**: 문제없습니다.
   - virtio 커서 plane은 ARGB8888의 64x64 버퍼만 받습니다.
   - 그런데 Intel이 아닌 소프트웨어 렌더링 모드에서는 `hook.sh`가 `ro.vendor.hwc.use_overlay_planes=false`를 설정합니다.
