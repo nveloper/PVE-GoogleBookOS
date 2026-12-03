@@ -163,7 +163,7 @@ fi
 
 REL=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/pve-modules-r7   # r7 = the module tree of kernel #68 (virtio, IPU6, virtio_gpu.dumb_xbgr)
 MODS=gbos86-modules-6.18.21-gbos-whl-r7.tar.xz;            MODS_SHA=c8b4f9cbd8761cdb3db228538f5fdd240e12387a46663c1e59d140004fc95121
-REL_FW=https://github.com/linuxkid473/gbos-x86/releases/download/v35
+REL_FW=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/external-e1
 FW=gbos86-firmware-12dfe670-sof2026.09.2-r4.tar.xz;        FW_SHA=8ad4ce620194e6555fe747bff95eb75b74c3c8f198ff7e3d5280c02f37bb1463
 # KernelSU's userspace (the kernel part is built into the kernel, see kernel/kernelsu/): the manager app and the daemon.
 # The kernel only accepts a manager APK with the official signing certificate, so the release APK is used, not a Play Store copy.
@@ -172,7 +172,7 @@ KSU_APK=KernelSU_v3.3.1_32680-release.apk;                  KSU_APK_SHA=b4a059ac
 KSUD=ksud-x86_64-linux-android;                             KSUD_SHA=5324a1e8f2f3c74dc69624c4cd973fb9bc1d5da3614a2f2e694583f73bd13cbd
 # SwiftShader as an Android Vulkan HAL (tools/swiftshader-android/build.sh): hook.sh binds it over Google's Intel Vulkan driver on
 # laptops without an Intel GPU (AMD, NVIDIA) or on older Intel laptops (Gen <= 8 Broadwell/Haswell) lacking hardware Vulkan in Google's image.
-REL_SWR=https://github.com/linuxkid473/gbos-x86/releases/download/v38
+REL_SWR=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/external-e1
 SWR=gbos86-swr-r1.tar.xz;                                  SWR_SHA=7faaa84e3453523ae80d3792983e13d88324e6ce66367a93260e53541147f66a
 # The Google build comes from lapis/BUILD (one place to change when moving to a new build: see porting.md)
 . lapis/BUILD; GOOGLE=$URL
