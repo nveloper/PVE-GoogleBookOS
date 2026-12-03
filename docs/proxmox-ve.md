@@ -20,7 +20,7 @@
   - virtio PCI와 virtio-blk가 내장이 되면서 `virtio_pci*.ko`와 `virtio_blk.ko`가 더 이상 만들어지지 않으므로
     `kernel/stage0_modules.txt`에서 뺐습니다. 이 목록에 없는 모듈이 남아 있으면 stage0 initramfs 단계가 실패합니다.
   - AOSP 트리(1afe39edb)와 system clang 18로 `olddefconfig`를 돌려 위 심볼이 모두 요청한 값으로 남는 것을 확인했습니다 (2026-11-26).
-- 저장소의 커널(`usb/out/BOOTX64.EFI`, #66)과 모듈 릴리스 `pve-modules-r6`에 이 설정이 들어 있습니다. `./build.sh`가 r6를 받습니다.
+- 저장소의 커널(`usb/out/BOOTX64.EFI`, #68)과 모듈 릴리스 `pve-modules-r7`에 이 설정이 들어 있습니다. `./build.sh`가 r7을 받습니다.
   커널을 직접 다시 빌드하면 모듈도 같은 빌드에서 나와야 합니다(서명 키가 빌드마다 다름).
 - 빌드 로그의 `configure_whl.py --check` 출력에서 "generic symbols not resolved" 목록을 확인하세요.
   여기에 VIRTIO 항목이 나오면 Google 기본 config에 의존성이 빠져 있다는 뜻입니다.
@@ -189,7 +189,7 @@ vga: virtio
   scanout은 framebuffer 포맷을 전달하지 않아 XB24 화면의 R/B가 바뀝니다. `kernel/isa_emu_patch/virtio_gpu_dumb_xbgr.sh`가
   `virtio_gpu.dumb_xbgr`를 추가하고 `hook.sh`가 켭니다(`VIRTIO_XBGR=0`이면 안 함).
   - virtio_gpu의 DRM 카드는 PCI 부모 아래에 등록되어 `card*/device/driver`가 `virtio-pci`입니다. 그래서 virtio 버스를 보고 판별합니다.
-  - **저장소의 EFI(#66)와 모듈 릴리스 r6에는 아직 없습니다.** `kernel/build_kernel.sh`로 커널과 모듈을 함께 빌드해야 합니다.
+  - 저장소의 EFI(#68)와 모듈 릴리스 r7에 들어 있습니다. 예전 `usb/modules`(r6)가 남아 있으면 지우고 빌드하세요. `build.sh`는 커널 릴리스 이름만 비교해 다시 받지 않습니다.
 - **커서 plane**: 문제없습니다.
   - virtio 커서 plane은 ARGB8888의 64x64 버퍼만 받습니다.
   - 그런데 Intel이 아닌 소프트웨어 렌더링 모드에서는 `hook.sh`가 `ro.vendor.hwc.use_overlay_planes=false`를 설정합니다.
