@@ -10,7 +10,7 @@
 |---|---|---|
 | **A. Intel iGPU 노드** (iGPU 패스스루) | i915 + Google 자체 Vulkan(ANV). 실제 노트북과 같은 경로 | 가장 유력 |
 | **B. AMD Ryzen 5 5600G 노드** (Vega iGPU 패스스루) | amdgpu + RADV 또는 SwiftShader(`GPU_SOFTWARE=auto`가 자동 선택) | 패스스루만 되면 동작할 가능성 있음. 패스스루 자체가 까다로움 |
-| **C. GPU 없음** (A·B 공통 대안) | virtio-gpu + SwiftShader(CPU 렌더링) | 미검증. 느림 |
+| **C. GPU 없음** (A·B 공통 대안) | virtio-gpu + SwiftShader(CPU 렌더링) | 실제 PVE에서 라이브 부팅 확인 (2026-12-03). 느림 |
 
 ## 1. 코드 쪽 준비 (이 저장소에서 바꾼 것)
 
@@ -94,7 +94,7 @@ ostype: l26
   `qm resume`해야 합니다. 그래서 `hook.sh`가 하이퍼바이저를 감지하면 커널 wakelock(`gbos_vm_no_suspend`)을 잡아 절전을 막습니다.
   `gbos.cfg`의 `VM_SUSPEND=1`로 되돌릴 수 있습니다.
 - **화면 자동 꺼짐 안 함.** 게스트가 출력을 끄면 콘솔에 QEMU의 "Display output is not active."가 나옵니다(커널 #68, QEMU 10.0에서 재현).
-  `hook.sh`가 VM에서 화면 시간 제한을 최대로 바꿉니다(`/data`마다 한 번, `VM_SCREEN_OFF=1`이면 안 함). 실제 VM에서는 미확인입니다.
+  `hook.sh`가 VM에서 화면 시간 제한을 최대로 바꿉니다(`/data`마다 한 번, `VM_SCREEN_OFF=1`이면 안 함). 실제 PVE VM에서 확인했습니다.
 - **블루투스 끔.** 블루투스 컨트롤러가 없는 VM에서는 블루투스 HAL 초기화가 실패해 `com.google.android.bluetooth`가 1분마다
   abort하고 재시작합니다. `hook.sh`가 VM에 `hci` 장치가 없으면 `boot_completed` 때 블루투스를 끄고(`bluetooth_on=0`, 유지됨)
   다음 부팅부터는 블루투스 스택이 시작되지 않습니다. USB 블루투스 어댑터를 넘기면 이 처리는 하지 않습니다.

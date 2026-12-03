@@ -6,7 +6,7 @@
 #
 #   BASE_CONFIG  a kernel .config to start from. Default: the one embedded in the shipped kernel
 #                (usb/out/BOOTX64.EFI), extracted with tools/extract_ikconfig.py. The upstream
-#                source is Google's recovery kernel config (README "Building from scratch").
+#                source is Google's recovery kernel config (docs/details.md "Building from scratch").
 #   JOBS         parallel compile jobs (default: nproc)
 #
 # What it does:

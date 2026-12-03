@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build Mesa's AMD Vulkan driver (RADV) as an Android vendor Vulkan HAL ("vulkan.<name>.so", x86_64) with the NDK, for AMD GPUs
 # (Ryzen / Radeon). Google's image only has an Intel Vulkan driver; hook.sh can bind the result over /vendor/lib64/hw/vulkan.intel.so.
-# EXPERIMENTAL: never run on a real AMD laptop (see README "AMD graphics").
+# EXPERIMENTAL: never run on a real AMD laptop (see docs/details.md "AMD graphics").
 #
 #   tools/radv-android/build.sh [OUT_DIR]
 #

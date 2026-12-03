@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """run_isa_qemu.py KERNEL -- boot KERNEL with the ISA emulator's own test program as /init.
 
-This is the project's ISA emulator test (kernel/isa_emu_test/t.c, 16 known answers) without the
+This is the project's ISA emulator test (kernel/isa_emu_test/t.c, 19 known answers) without the
 gbrunch helper module: the test program is put into a tiny initramfs and the kernel is booted in
 QEMU. The stock kernel dies with SIGILL on the first emulated instruction, ours must print
-16/16 PASS.
+19/19 PASS.
 """
 import pathlib
 import subprocess
@@ -61,7 +61,7 @@ def main() -> int:
     for line in out.splitlines():
         if line.startswith(("PASS ", "FAIL ")):
             print(" ", line)
-    if passes == 16 and fails == 0:
+    if passes == 19 and fails == 0:
         print("ISA_EMU_TEST_PASS")
         return 0
     print("ISA_EMU_TEST_FAIL")

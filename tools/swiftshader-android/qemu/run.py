@@ -2,7 +2,7 @@
 """Run the SwiftShader HAL smoke test (vktest.c) inside Google's real userspace under QEMU (TCG, no Android init needed).
 
   run.py HAL.so [--kernel kernel/out_isa/bzImage] [--parts lapis/parts] [--busybox kernel/out/busybox] [--cpu Skylake-Client]
-(the kernel, parts and busybox are not in git: see README "Building from scratch"; env KERNEL / PARTS / BUSYBOX work too)
+(the kernel, parts and busybox are not in git: see docs/details.md "Building from scratch"; env KERNEL / PARTS / BUSYBOX work too)
 
 Boots a kernel with a tiny initramfs that mounts Google's system/vendor/product/system_ext erofs images (read-only, as
 lapis/qemu/run_b.py does), bind-mounts HAL.so over /vendor/lib64/hw/vulkan.intel.so exactly like hook.sh does, then runs vktest
