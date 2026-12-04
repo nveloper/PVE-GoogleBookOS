@@ -599,6 +599,14 @@ fi
 # Virtual machine: QEMU's absolute pointer (PVE `tablet: 1`) is not a pointer for Android, and the console keyboard is re-emitted
 # too. gbos_vminput (vminput/gbos_vminput.c) turns the tablet into a touchscreen (click = touch at the cursor, right = Back,
 # wheel = swipe) and QEMU's keyboards into one uinput keyboard. Log: logs/boot-N/vminput.txt. VM_INPUT=0 in gbos.cfg disables it.
+# Virtual machine without a battery: Android shows 0%. At boot_completed the battery service is told 100%, AC, full; present
+# goes last, since present with level 0 would shut Android down at once. Lost on reboot, so it runs every boot. VM_BATTERY=0 disables.
+GBOS_VM_BATT_START=
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_BATTERY:-1}" != 0 ] \
+   && ! grep -qs Battery ${SYSFS:-/sys}/class/power_supply/*/type; then
+  GBOS_VM_BATT_START='    start gbos_vm_batt'
+  log "hook: VM without a battery: shown as 100% on AC at boot_completed (VM_BATTERY=0 disables)"
+fi
 GBOS_VM_INPUT_START=
 if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_INPUT:-1}" != 0 ] && [ -x $G/gbos_vminput ]; then
   GBOS_VM_INPUT_START='    start gbos_vminput'
@@ -1080,6 +1088,7 @@ $GBOS_CAMERA_CAPTURE_START
     start gbos_devname
 $GBOS_VM_NOBT_START
 $GBOS_VM_SCREEN_START
+$GBOS_VM_BATT_START
     start gbos_talkback
     start gbos_iptsd
     $SURFACESTART
@@ -1214,6 +1223,14 @@ service gbos_talkback /system/bin/sh -c "[ '$ACCESSIBILITY' = talkback ] || exit
 
 # VM without a Bluetooth controller (see GBOS_VM_NOBT_START): switch Bluetooth off for good.
 service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings put global bluetooth_on 0"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# VM without a battery (see GBOS_VM_BATT_START). One command line: no gap between the steps.
+service gbos_vm_batt /system/bin/sh -c "dumpsys battery set level 100; dumpsys battery set ac 1; dumpsys battery set status 5; dumpsys battery set present 1"
     user root
     group root
     seclabel u:r:shell:s0
