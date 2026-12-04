@@ -1736,6 +1736,14 @@ gbos_audio_card() {
   grep '\[' $_as/cards 2>/dev/null | grep -v -i -E 'hdmi|nvidia|HDA ATI|radeon' | head -n 1
 }
 # --- end audio card selection ---
+# Virtual machine (PVE audio0 ich9-intel-hda): QEMU's HDA card registers as "Intel"/"Intel_1", and Android's desktop audio HAL then
+# reports "internal card not found" and exposes no output, so apps (and a remote-desktop server's audio capture) have nothing to
+# play into. The card id is writable: name the codec card PCH so the stock HDA config (gbos-hda-pch) applies. VM_AUDIO_PCH=0 keeps it.
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_AUDIO_PCH:-1}" != 0 ] && ! grep -q '\[PCH ' /proc/asound/cards 2>/dev/null; then
+  _vc=$(gbos_audio_card | sed -n 's/^ *\([0-9][0-9]*\) \[.*/\1/p')
+  if [ -n "$_vc" ] && printf PCH > /sys/class/sound/card$_vc/id 2>/dev/null; then log "hook: VM: sound card $_vc renamed PCH (QEMU HDA)"
+  else log "hook: VM: could not rename the sound card to PCH (card '${_vc:-none}')"; fi
+fi
 A=/new/vendor/etc/audio
 AC=gbos-hda-pch
 if [ -f $G/audio/gbos-hda-pch/audio_config.xml ]; then
