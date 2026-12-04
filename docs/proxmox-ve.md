@@ -223,15 +223,49 @@ vga: virtio
   `log.tag.drmhwc=WARN`이 정보 줄을 숨기므로 첫 부팅은 `gbos.cfg`에 `DRMHWC_VERBOSE=1`을 넣으세요.
 - `vga: std`(bochs)나 `qxl`은 쓰지 마세요. minigbm에 해당 백엔드가 없습니다.
 - CPU 렌더링이라 느립니다. `gbos.cfg`에 `RESOLUTION=1280x720`처럼 작은 해상도를 넣고, 코어를 넉넉히 주세요 (6 이상).
-- **Venus (실험, 호스트 GPU로 Vulkan 실행)**: `usb/patched/vulkan.venus.so`(`tools/venus-android/build.sh`, Mesa Venus, Docker 없이 NDK로 빌드).
-  - 노드에 필요: `apt install mesa-vulkan-drivers virgl-server`, 그리고 `tools/pve_virgl_venus.sh`(virglrenderer를 `-Dminigbm_allocation=true`로
-    다시 빌드. Debian 빌드로는 Venus가 gralloc 버퍼를 가져오지 못해 render server가 `invalid res_id`를 남기고 화면이 까맣습니다).
-  게스트 커널이 `[drm] features: +virgl ... +resource_blob +host_visible`을 보고하면 `hook.sh`가 SwiftShader 대신 Venus를 붙입니다.
-  Venus 부팅에서는 logcat을 `logs/boot-N/logcat.txt`에 남깁니다(`VENUS_LOGCAT=0`이면 안 남김). `GPU_VULKAN=swiftshader`로 끌 수 있습니다.
-  - 노드: PVE 9의 QEMU 11과 libvirglrenderer1 1.1(Venus 포함)에서 아래처럼 켭니다(VA102E에서 3D 기능 협상까지 확인).
-    `qm set VMID --vga virtio-gl --args "<기존 args> -global virtio-vga-gl.blob=true -global virtio-vga-gl.venus=true -global virtio-vga-gl.hostmem=4G -object memory-backend-memfd,id=gbmem,size=<memory>M,share=on -machine memory-backend=gbmem"`
-  - Venus 없이 3D만 켜면(SwiftShader + virgl 버퍼) 화면이 까맣습니다. 되돌리기: `qm set VMID --vga virtio`.
-  - Venus로 실제 화면이 나오는지는 아직 확인하지 않았습니다(gralloc이 만드는 virgl 버퍼를 Venus가 가져올 수 있어야 함).
+- **Venus (호스트 GPU로 Vulkan 실행, VA102E에서 동작 확인 2026-12-04)**: 게스트 커널이 `[drm] features: +virgl ... +resource_blob +host_visible`을
+  보고하면 `hook.sh`가 SwiftShader 대신 `usb/patched/vulkan.venus.so`(`tools/venus-android/build.sh`, Mesa Venus, Docker 없이 NDK로 빌드)를 붙입니다.
+  `GPU_VULKAN=swiftshader`로 끕니다. 화면 출력, `screencap`, `screenrecord`(가상 디스플레이 → MediaCodec)까지 확인했습니다.
+  - **노드 준비** (재부팅 불필요, VM만 다시 시작)
+    1. `apt install mesa-vulkan-drivers virgl-server` (RADV와 `/usr/libexec/virgl_render_server`; 없으면 Venus가 호스트 GPU를 못 찾거나 blob 생성이 실패)
+    2. `bash -c "$(curl -fsSL .../tools/pve_virgl_venus.sh)"`: virglrenderer(Debian과 같은 버전)를 패치해 다시 빌드하고 시스템 라이브러리를 바꿉니다.
+       원본은 `/var/lib/gbos86-virgl-backup/`, 되돌리기는 같은 명령에 `_ --revert`. apt가 virglrenderer를 업그레이드하면 다시 실행해야 합니다.
+       로드된 빌드는 `journalctl | grep gbos86-virgl: build`로 확인합니다.
+    3. `qm set VMID --vga virtio-gl --args "<기존 args> -global virtio-vga-gl.blob=true -global virtio-vga-gl.venus=true -global virtio-vga-gl.hostmem=4G -object memory-backend-memfd,id=gbmem,size=<memory>M,share=on -machine memory-backend=gbmem"`
+       되돌리기: `qm set VMID --vga virtio` (그러면 SwiftShader).
+  - **virglrenderer 패치가 하는 일** (각각 실제로 겪은 증상)
+    - `-Dminigbm_allocation=true` + QEMU의 외부 EGL 경로에서도 gbm을 엶: 안 하면 gralloc 버퍼를 dma-buf로 내보낼 수 없어 `invalid res_id`, 검은 화면.
+    - 모든 2D 리소스를 linear gbm BO로: 텍스처/CPU용 버퍼도 Venus가 가져가야 하고, 게스트 gralloc은 linear로 기술합니다.
+    - gbm 플래그를 Mesa가 아는 것만 남김: virglrenderer의 `GBM_BO_USE_TEXTURING`(1<<5)은 Mesa에서 PROTECTED라 생성 실패, CURSOR는 64x64만 됨(21x21 포인터 실패).
+    - CPU 전용 YUV(NV12) 리소스는 게스트 메모리에만: 소프트웨어 인코더 작업 버퍼, 없으면 `Unknown format is 166`으로 screenrecord가 빈 파일.
+    - gbm BO를 GL이 아니라 BO에서 직접 읽음, 컨텍스트에 붙지 않은 리소스를 첫 전송 때 붙임(게스트 커널의 context_init 경로가 건너뜀):
+      없으면 screencap과 screenrecord가 검은 화면.
+  - **게스트 Mesa 패치** (`tools/venus-android/patch_mesa.py`): Google minigbm이 주는 stride(1, size 0)를 AHB 픽셀 stride로 다시 계산,
+    linear rowPitch를 256바이트로 정렬(RADV), 가져오기 실패 후 NULL 참조 방지.
+  - **Venus 부팅 설정**: SurfaceFlinger 레이어 캐싱 끔(`debug.sf.enable_layer_caching=0`, 화면이 바뀔 때마다 버퍼 재할당이 초당 10여 회;
+    `VENUS_LAYER_CACHING=1`로 유지). `VENUS_LOGCAT=1`이면 logcat을 `logs/boot-N/logcat.txt`에 남깁니다.
+  - **영상 인코딩은 여전히 CPU(소프트웨어)**입니다. virgl 영상 경로(VA-API)로 VCN H.264 인코딩(1080p 약 100fps)까지는 시험했지만,
+    헤더 전달 문제와 그 수정 후 노드 QEMU가 무한 반복에 빠지는 문제가 남아 되돌렸습니다(커밋 3c7efb7).
+
+### VM 안에서 쓰는 것 (hook.sh, 하이퍼바이저일 때만)
+
+- **입력** (`gbos_vminput`, `VM_INPUT=0`이면 안 함): QEMU 태블릿(이름에 QEMU) → 터치스크린, 콘솔 키보드 → uinput 키보드.
+  다른 앱이 만든 절대 좌표 마우스는 건드리지 않습니다. 원격 데스크톱 앱이 커서를 보이게 하려면 uinput 마우스 장치로 입력해야 합니다
+  (직접 주입한 이벤트나 터치에는 Android가 커서를 그리지 않음).
+- **adb over TCP 5555** (`VM_ADB=0`이면 안 함): Googlebook OS는 adbd를 `tcp:localhost:5555`에만 열어서, `service.adb.listen_addrs=tcp:5555`로
+  바꾸고 다시 시작합니다. 키 인증은 유지되므로 처음 연결할 때 VM 화면에서 허용해야 합니다. 결과는 `logs/boot-N/adb.txt`.
+- **소리** (`VM_AUDIO_PCH=0`이면 안 함): QEMU HDA 카드 id가 `Intel_1`이면 데스크톱 오디오 HAL이 "internal card not found"로 출력 장치를 만들지 않아
+  부팅 초기에 카드 id를 `PCH`로 바꿉니다. 그러면 Speaker 출력이 생깁니다. PVE `audio0`가 `driver=none`이라 노드로는 나가지 않고,
+  원격 앱이 캡처해야 들립니다(재생 캡처는 `ROUTE_FLAG_LOOP_BACK_RENDER` 정책 mix 권장, 녹음 시작 후 시작된 재생만 옮겨 감).
+- **배터리** (`VM_BATTERY=0`이면 안 함): 배터리가 없으면 부팅마다 100%, AC 연결로 표시합니다.
+- **화면 크기** (`VM_SIZE=0` 끔, `VM_SIZE=WxH@DPI` 지정): GPU 패스스루면 2420x1668@280, virtio-gpu면 1210x834@140.
+  종류가 바뀔 때만 적용하므로 손으로 바꾼 크기는 유지됩니다.
+
+### 노드에서 쓰는 도구
+
+- `pve_install.sh --update VMID`: 설치된 VM 디스크(SATA, NVMe, Ceph RBD)의 GBOSSYS에 저장소의 스크립트·바이너리를 복사합니다(Google 이미지 재다운로드 없음).
+  VM을 끄고, 바꾸기 전 파일은 `gbos/.pre-update/`에 둡니다.
+- `pve_gbos_logs.sh VMID [패턴]`: 꺼진 VM의 마지막 부팅 로그(크래시, 그래픽, 부팅 진행, adb.txt)와 노드의 QEMU/virgl 로그를 읽기 전용으로 요약합니다.
 
 ## 4. 설치와 디스크 (가장 주의할 부분)
 
