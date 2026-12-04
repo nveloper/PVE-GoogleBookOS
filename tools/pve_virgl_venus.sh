@@ -78,6 +78,14 @@ s = s.replace(old, "   (void)flags; /* gbos86: tools/pve_virgl_venus.sh: every 2
 old2 = "   if (virgl_bind_flags & VIRGL_BIND_LINEAR)\n      flags |= GBM_BO_USE_LINEAR;\n"
 assert s.count(old2) == 1
 s = s.replace(old2, "   flags |= GBM_BO_USE_LINEAR; /* gbos86: tools/pve_virgl_venus.sh */\n")
+# Mesa's libgbm on the host only knows SCANOUT/CURSOR/RENDERING/LINEAR(/WRITE/PROTECTED/FRONT_RENDERING); the minigbm-only flags
+# virglrenderer adds (TEXTURING, SW_READ/WRITE, camera, video) make gbm_bo_create fail (gralloc's small CPU-written textures, e.g.
+# 21x21 BGRA, bind 0x50150008: "no gbm for res: step 6"), so keep only what Mesa's gbm understands.
+old3 = "uint32_t virgl_gbm_convert_flags(uint32_t virgl_bind_flags)\n{\n   uint32_t flags = 0;\n"
+assert s.count(old3) == 1
+s = s.replace("\n   return flags;\n}\n", "\n   return flags;\n}\n", 1)
+i = s.index(old3); j = s.index("   return flags;\n}", i)
+s = s[:j] + "   flags &= GBM_BO_USE_SCANOUT | GBM_BO_USE_CURSOR | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR; /* gbos86 */\n" + s[j:]
 open(p, "w").write(s)
 PY
 # Bring-up diagnostics: why a vrend resource did not get a gbm buffer (then it cannot be exported to Venus).
