@@ -126,6 +126,33 @@ assert s.count(old) == 1
 s = s.replace(old, "   if (res->gbm_bo) { /* gbos86: tools/pve_virgl_venus.sh: read the BO, not GL */\n")
 open(p, "w").write(s)
 PY
+# The guest kernel (virtio_gpu with context_init) skips CTX_ATTACH_RESOURCE for buffers a process imports before its virgl context
+# exists (virtio_gpu_gem_object_open), and never attaches them later: minigbm in screencap or the video encoder then transfers from
+# a buffer SurfaceFlinger rendered and gets "Illegal resource" (empty screencap, black screenrecord). Attach such a resource on
+# first use when it exists on the host.
+python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: late-attach patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = """   res = vrend_renderer_ctx_res_lookup(ctx, dst_handle);
+   if (!res) {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, dst_handle);
+      return EINVAL;
+   }
+
+   if (!check_transfer_iovec(res, info)) {"""
+assert s.count(old) == 1
+s = s.replace(old, old.replace("""   if (!res) {
+      vrend_report""", """   if (!res) { /* gbos86: tools/pve_virgl_venus.sh: attach a resource the guest kernel did not */
+      struct virgl_resource *vr = virgl_resource_lookup(dst_handle);
+      if (vr && vr->pipe_resource) {
+         vrend_renderer_attach_res_ctx(ctx, vr);
+         res = vrend_renderer_ctx_res_lookup(ctx, dst_handle);
+      }
+   }
+   if (!res) {
+      vrend_report""", 1))
+open(p, "w").write(s)
+PY
 # CPU-only YUV buffers (the software video encoder's NV12 work buffers: bind has no sampler/render-target/scanout bit) have no
 # GL texture format and Mesa's gbm cannot hold them: vrend failed the resource ("Unknown format is 166"), MediaCodec got nothing and
 # screenrecord wrote an empty file. Keep them in guest memory only: the guest's CPU reads and writes that backing directly, so the
