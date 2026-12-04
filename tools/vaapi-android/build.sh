@@ -11,7 +11,6 @@ W=${WORK:-$HERE/../../build/venus}; W=$(cd "$W" && pwd)
 OUT=${1:-$W/va-out}; mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 cd "$W"
 [ -f cross.txt ] && [ -f sys/lib/libdrm.a ] && [ -d mesa/.git ] || { echo "run tools/venus-android/build.sh first"; exit 1; }
-(cd mesa && python3 "$HERE/../venus-android/patch_mesa.py")
 PATH=$W/venv/bin:$PATH; export PATH
 [ -d libva ] || git clone -q --depth 1 --branch 2.22.0 https://github.com/intel/libva.git libva
 [ -d libva-utils ] || git clone -q --depth 1 --branch 2.22.0 https://github.com/intel/libva-utils.git libva-utils
