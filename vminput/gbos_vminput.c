@@ -99,8 +99,10 @@ static int classify(int fd, const char *name) {
   ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs);
   ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key);
   if (!strncmp(name, "gbOS VM", 7)) return T_NONE;
+  // Only QEMU's own absolute pointers (USB tablet, virtio tablet): an absolute mouse created by an app (a remote-desktop server's
+  // uinput device, say) must stay a mouse, or Android shows no cursor for it.
   if (TEST(EV_ABS, ev) && TEST(ABS_X, abs) && TEST(ABS_Y, abs) && !TEST(BTN_TOUCH, key) && TEST(BTN_LEFT, key)
-      && !TEST(ABS_MT_POSITION_X, abs)) return T_TABLET;
+      && !TEST(ABS_MT_POSITION_X, abs) && strstr(name, "QEMU")) return T_TABLET;
   if (TEST(EV_KEY, ev) && TEST(KEY_A, key) && TEST(KEY_ENTER, key)
       && (strstr(name, "AT Translated Set 2") || strstr(name, "QEMU"))) return T_KBD;
   return T_NONE;
