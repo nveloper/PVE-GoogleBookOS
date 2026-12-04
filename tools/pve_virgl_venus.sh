@@ -1,0 +1,56 @@
+#!/bin/bash
+# Rebuild virglrenderer on a Proxmox VE node so Venus (gbOS86's vulkan.venus.so) can use Android's gralloc buffers. Run as root ON THE NODE.
+#
+#   bash pve_virgl_venus.sh            build and install (the VMs using virtio-gl must be restarted afterwards)
+#   bash pve_virgl_venus.sh --revert   put Debian's packages back (apt install --reinstall libvirglrenderer1 virgl-server)
+#
+# Why: Android's gralloc (minigbm) allocates its buffers in virgl's OpenGL renderer (vrend). Venus runs in a separate process
+# (virgl_render_server) and can only import a vrend buffer that vrend can export as a dma-buf, which virglrenderer only compiles in
+# with -Dminigbm_allocation=true (vrend then allocates through the host's libgbm). Debian builds it without, so the render server
+# logs "vkr: failed to query resource props: invalid res_id N" and the guest screen stays black.
+# What it does: installs the build dependencies (apt), builds virglrenderer (the same version as Debian's package) with
+# -Dvenus=true -Dminigbm_allocation=true into a temporary directory, and copies libvirglrenderer.so.1.* and virgl_render_server over
+# Debian's (the old files are kept in /var/lib/gbos86-virgl-backup/). apt will put Debian's back on the next virglrenderer upgrade;
+# run this again then. Nothing else on the node is changed, and running VMs keep the old library until they are restarted.
+set -euo pipefail
+LIBDIR=/usr/lib/x86_64-linux-gnu
+SERVER=/usr/libexec/virgl_render_server
+BK=/var/lib/gbos86-virgl-backup
+die() { echo "ERROR: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root"
+
+if [ "${1:-}" = --revert ]; then
+  apt-get install -y --reinstall libvirglrenderer1 virgl-server
+  echo "Debian's virglrenderer is back. Restart the VMs that use virtio-gl."
+  exit 0
+fi
+
+VER=$(dpkg-query -W -f '${Version}' libvirglrenderer1 2>/dev/null) || die "libvirglrenderer1 is not installed"
+UP=${VER%%-*}; UP=${UP#*:}
+dpkg -s virgl-server >/dev/null 2>&1 || apt-get install -y virgl-server
+echo "== virglrenderer $UP (Debian $VER) with Venus + minigbm_allocation"
+apt-get install -y --no-install-recommends git meson ninja-build pkg-config gcc python3-yaml \
+  libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev libva-dev >/dev/null
+
+W=$(mktemp -d /var/tmp/gbos86-virgl.XXXXXX)
+trap 'rm -rf "$W"' EXIT
+git clone -q --depth 1 --branch "$UP" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$W/src" 2>/dev/null \
+  || die "cannot fetch virglrenderer $UP"
+meson setup "$W/b" "$W/src" --prefix=/usr --libdir="$LIBDIR" --libexecdir=/usr/libexec --buildtype=release \
+  -Dvenus=true -Dminigbm_allocation=true -Dvideo=true -Dtests=false > "$W/setup.log" 2>&1 \
+  || { tail -30 "$W/setup.log"; die "meson setup failed"; }
+ninja -C "$W/b" > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; die "build failed"; }
+NEWLIB=$(ls "$W"/b/src/libvirglrenderer.so.1.* | head -1)
+NEWSRV=$W/b/server/virgl_render_server
+[ -f "$NEWLIB" ] && [ -f "$NEWSRV" ] || die "build output missing"
+OLDLIB=$(readlink -f "$LIBDIR/libvirglrenderer.so.1")
+[ -f "$OLDLIB" ] || die "no $LIBDIR/libvirglrenderer.so.1"
+
+mkdir -p "$BK"
+[ -f "$BK/$(basename "$OLDLIB")" ] || cp -a "$OLDLIB" "$BK/"
+[ -f "$BK/virgl_render_server" ] || cp -a "$SERVER" "$BK/"
+install -m 644 "$NEWLIB" "$OLDLIB.new" && mv -f "$OLDLIB.new" "$OLDLIB"
+install -m 755 "$NEWSRV" "$SERVER.new" && mv -f "$SERVER.new" "$SERVER"
+ldconfig
+echo "Installed: $OLDLIB and $SERVER (Debian's copies in $BK)."
+echo "Restart the VMs that use virtio-gl (qm stop VMID; qm start VMID). To undo: bash $0 --revert"

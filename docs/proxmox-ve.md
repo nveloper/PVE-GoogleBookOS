@@ -224,6 +224,8 @@ vga: virtio
 - `vga: std`(bochs)나 `qxl`은 쓰지 마세요. minigbm에 해당 백엔드가 없습니다.
 - CPU 렌더링이라 느립니다. `gbos.cfg`에 `RESOLUTION=1280x720`처럼 작은 해상도를 넣고, 코어를 넉넉히 주세요 (6 이상).
 - **Venus (실험, 호스트 GPU로 Vulkan 실행)**: `usb/patched/vulkan.venus.so`(`tools/venus-android/build.sh`, Mesa Venus, Docker 없이 NDK로 빌드).
+  - 노드에 필요: `apt install mesa-vulkan-drivers virgl-server`, 그리고 `tools/pve_virgl_venus.sh`(virglrenderer를 `-Dminigbm_allocation=true`로
+    다시 빌드. Debian 빌드로는 Venus가 gralloc 버퍼를 가져오지 못해 render server가 `invalid res_id`를 남기고 화면이 까맣습니다).
   게스트 커널이 `[drm] features: +virgl ... +resource_blob +host_visible`을 보고하면 `hook.sh`가 SwiftShader 대신 Venus를 붙입니다.
   Venus 부팅에서는 logcat을 `logs/boot-N/logcat.txt`에 남깁니다(`VENUS_LOGCAT=0`이면 안 남김). `GPU_VULKAN=swiftshader`로 끌 수 있습니다.
   - 노드: PVE 9의 QEMU 11과 libvirglrenderer1 1.1(Venus 포함)에서 아래처럼 켭니다(VA102E에서 3D 기능 협상까지 확인).
