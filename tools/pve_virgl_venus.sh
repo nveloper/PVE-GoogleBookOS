@@ -151,37 +151,6 @@ s = s.replace(old, old.replace("""   if (!res) {
       vrend_report""", 1))
 open(p, "w").write(s)
 PY
-# Hardware video (VA-API on the host GPU, for the guest's Mesa virgl VA driver: tools/vaapi-android/build.sh). virglrenderer only
-# starts it when the VMM passes VIRGL_RENDERER_USE_VIDEO and a DRM fd; PVE's QEMU passes neither, so the guest saw no codec
-# (vainfo: VideoProc only). Always enable it, on the render node gbm already opened.
-python3 - "$W/src/src/virglrenderer.c" "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: video patch does not apply"
-import sys
-p = sys.argv[1]; s = open(p).read()
-old = "      if (flags & VIRGL_RENDERER_USE_VIDEO)\n         renderer_flags |= VREND_USE_VIDEO;\n"
-assert s.count(old) == 1
-s = s.replace(old, "      renderer_flags |= VREND_USE_VIDEO; /* gbos86: tools/pve_virgl_venus.sh */\n")
-open(p, "w").write(s)
-p = sys.argv[2]; s = open(p).read()
-old = """        if (vrend_clicbs->get_drm_fd)
-            vrend_video_init(vrend_clicbs->get_drm_fd());
-        else
-            virgl_warn("Video disabled due to missing get_drm_fd\\n");
-"""
-assert s.count(old) == 1, "video init anchor"
-s = s.replace(old, """        int vfd = vrend_clicbs->get_drm_fd ? vrend_clicbs->get_drm_fd() : -1;
-        if (vfd < 0 && gbm && gbm->fd >= 0) /* gbos86: tools/pve_virgl_venus.sh */
-            vfd = fcntl(gbm->fd, F_DUPFD_CLOEXEC, 0);
-        if (vfd >= 0 && vrend_video_init(vfd) == 0)
-            fprintf(stderr, "gbos86-virgl: video (VA-API) enabled\\n");
-        else
-            fprintf(stderr, "gbos86-virgl: video (VA-API) NOT enabled (fd %d)\\n", vfd);
-""")
-if "#include <fcntl.h>" not in s:
-    s = "#include <fcntl.h>\n" + s
-if "#include <stdio.h>" not in s:
-    s = "#include <stdio.h>\n" + s
-open(p, "w").write(s)
-PY
 # CPU-only YUV buffers (the software video encoder's NV12 work buffers: bind has no sampler/render-target/scanout bit) have no
 # GL texture format and Mesa's gbm cannot hold them: vrend failed the resource ("Unknown format is 166"), MediaCodec got nothing and
 # screenrecord wrote an empty file. Keep them in guest memory only: the guest's CPU reads and writes that backing directly, so the
