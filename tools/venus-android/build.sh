@@ -27,6 +27,7 @@ if [ ! -d mesa/.git ]; then
   git init -q mesa; git -C mesa fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git $MESA_TAG
 fi
 git -C mesa checkout -q -f $MESA_TAG 2>/dev/null || git -C mesa checkout -q -f FETCH_HEAD
+(cd mesa && python3 "$HERE/patch_mesa.py")
 [ -d drm/.git ] || git clone -q --depth 1 --branch $DRM_TAG https://gitlab.freedesktop.org/mesa/drm.git drm
 
 mkdir -p aosp

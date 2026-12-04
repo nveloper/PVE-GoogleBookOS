@@ -321,7 +321,12 @@ gbos_configure_boot_debug() {
   GBOS_DEBUG_DIAGNOSTIC_START=
   GBOS_DRM_DEBUG_STOP=
   # Venus is new: keep logcat on those boots (logs/boot-N/logcat.txt) until it is known to work. VENUS_LOGCAT=0 turns it off.
-  [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-1}" = 1 ] && GBOS_LOGCAT_START='    start gbos_logcat'
+  # ... and Venus's own init/error lines (tag MESA-VIRTIO, debug level) in it: debug.mesa.vn.debug is Mesa's VN_DEBUG.
+  GBOS_VENUS_PROPS=
+  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-1}" = 1 ]; then
+    GBOS_LOGCAT_START='    start gbos_logcat'
+    GBOS_VENUS_PROPS='    setprop debug.mesa.vn.debug init,result'
+  fi
   if [ "${DEBUG_LOGS:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
     GBOS_DEBUG_DIAGNOSTIC_START='    start gbos_audiodiag
@@ -1089,6 +1094,7 @@ $GBOS_GPU_IRQ_LINK
 
 on post-fs-data
 $IDCRC
+$GBOS_VENUS_PROPS
 on boot
 $GBOS_VM_INPUT_START
     setprop persist.zygote.zygote_next.start_on_boot false
