@@ -42,12 +42,32 @@ else:
 # VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT on gbOS86 VM 115).
 P3 = 'src/vulkan/runtime/vk_android.c'
 s = open(P3).read()
-O3 = '''   out->drmFormatModifier = info.modifier;
-   out->drmFormatModifierPlaneCount = info.num_planes;
+O3 = '''   for (size_t i = 0; i < info.num_planes; i++) {
+      out_layouts[i].offset = info.offsets[i];
+      out_layouts[i].rowPitch = info.strides[i];
+   }
 '''
-N3 = O3 + '''   mesa_loge("gbos86: gralloc layout fourcc 0x%x modifier 0x%llx planes %u stride0 %u offset0 %u size %llu",
+N3 = O3 + '''   /* gbos86: Google's minigbm answers the CrOS gralloc0 buffer-info query with a struct Mesa reads wrong: stride0 1, size 0
+    * (VM 115, 2026-12-04). For a single-plane linear buffer with an impossible stride, use the AHB's pixel stride instead. */
+   if (info.num_planes == 1 && info.modifier == DRM_FORMAT_MOD_LINEAR && in_hnd->pixel_stride > 0) {
+      unsigned cpp = 0;
+      switch (info.drm_fourcc) {
+      case DRM_FORMAT_ABGR8888: case DRM_FORMAT_XBGR8888: case DRM_FORMAT_ARGB8888: case DRM_FORMAT_XRGB8888:
+      case DRM_FORMAT_ABGR2101010: case DRM_FORMAT_XBGR2101010: cpp = 4; break;
+      case DRM_FORMAT_RGB565: cpp = 2; break;
+      case DRM_FORMAT_BGR888: case DRM_FORMAT_RGB888: cpp = 3; break;
+      case DRM_FORMAT_ABGR16161616F: case DRM_FORMAT_XBGR16161616F: cpp = 8; break;
+      case DRM_FORMAT_R8: cpp = 1; break;
+      default: break;
+      }
+      if (cpp && info.strides[0] < (uint32_t)in_hnd->pixel_stride * cpp) {
+         out_layouts[0].rowPitch = (uint32_t)in_hnd->pixel_stride * cpp;
+         out_layouts[0].offset = 0;
+      }
+   }
+   mesa_loge("gbos86: gralloc layout fourcc 0x%x modifier 0x%llx planes %u stride0 %u offset0 %u size %llu",
              (unsigned)info.drm_fourcc, (unsigned long long)info.modifier, (unsigned)info.num_planes,
-             (unsigned)info.strides[0], (unsigned)info.offsets[0], (unsigned long long)info.alloc_size);
+             (unsigned)out_layouts[0].rowPitch, (unsigned)info.offsets[0], (unsigned long long)info.alloc_size);
 '''
 if 'gbos86: gralloc layout' not in s:
     assert s.count(O3) == 1, 'vk_android.c anchor changed'
