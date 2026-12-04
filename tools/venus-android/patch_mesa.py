@@ -37,3 +37,20 @@ if N1 not in s:
     print('patched', P2)
 else:
     print('already patched', P2)
+
+# Bring-up: log the gralloc layout that Venus hands the host driver (RADV rejected it with
+# VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT on gbOS86 VM 115).
+P3 = 'src/vulkan/runtime/vk_android.c'
+s = open(P3).read()
+O3 = '''   out->drmFormatModifier = info.modifier;
+   out->drmFormatModifierPlaneCount = info.num_planes;
+'''
+N3 = O3 + '''   mesa_loge("gbos86: gralloc layout fourcc 0x%x modifier 0x%llx planes %u stride0 %u offset0 %u size %llu",
+             (unsigned)info.drm_fourcc, (unsigned long long)info.modifier, (unsigned)info.num_planes,
+             (unsigned)info.strides[0], (unsigned)info.offsets[0], (unsigned long long)info.alloc_size);
+'''
+if 'gbos86: gralloc layout' not in s:
+    assert s.count(O3) == 1, 'vk_android.c anchor changed'
+    s = s.replace(O3, N3)
+    open(P3, 'w').write(s)
+    print('patched', P3)
