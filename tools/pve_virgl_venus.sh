@@ -101,7 +101,7 @@ s = s.replace(old, old + """   if (!bo) { /* gbos86: tools/pve_virgl_venus.sh */
       int e = errno;
       bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0, gbm_format, gbm_flags | GBM_BO_USE_RENDERING);
       if (!bo)
-         fprintf(stderr, "gbos86-virgl: gbm_bo_create %ux%u fourcc 0x%x flags 0x%x failed: errno %d, then %d with RENDERING\n",
+         fprintf(stderr, "gbos86-virgl: gbm_bo_create %ux%u fourcc 0x%x flags 0x%x failed: errno %d, then %d with RENDERING\\n",
                  gr->base.width0, gr->base.height0, gbm_format, gbm_flags, e, errno);
    }
 """)
