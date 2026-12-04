@@ -39,7 +39,7 @@ git clone -q --depth 1 --branch "$UP" https://gitlab.freedesktop.org/virgl/virgl
 # QEMU (PVE's egl-headless) hands virglrenderer its own EGL display (vrend_winsys_init_external), and that path never opens gbm, so
 # -Dminigbm_allocation alone changes nothing: vrend still allocates plain GL textures that cannot be exported. Open gbm there too
 # (a render node of its own); the buffers are then gbm BOs imported into QEMU's EGL as dma-buf EGLImages, exportable to Venus.
-python3 - "$W/src/src/vrend_winsys.c" <<'PY' || die "virglrenderer source changed: patch does not apply"
+python3 - "$W/src/src/vrend_winsys.c" "$(date -u +%Y%m%dT%H%M%SZ)" <<'PY' || die "virglrenderer source changed: patch does not apply"
 import sys
 p = sys.argv[1]; s = open(p).read()
 old = """      egl = virgl_egl_init_external(egl_display);
@@ -50,6 +50,7 @@ assert s.count(old) == 1
 s = s.replace(old, old + """#ifdef ENABLE_GBM
       if (!gbm)
          gbm = virgl_gbm_init(-1); /* gbos86: tools/pve_virgl_venus.sh */
+      fprintf(stderr, "gbos86-virgl: build GBOS_BUILD_STAMP, gbm %s\\n", gbm ? "open" : "FAILED");
 #endif
 """)
 old2 = """   } else if (use_context == CONTEXT_EGL_EXTERNAL) {
@@ -63,6 +64,9 @@ s = s.replace(old2, old2 + """      if (gbm) {
          gbm = NULL;
       }
 """)
+s = s.replace("GBOS_BUILD_STAMP", sys.argv[2])
+if "#include <stdio.h>" not in s:
+    s = "#include <stdio.h>\n" + s
 open(p, "w").write(s)
 PY
 # Which vrend resources get a gbm buffer: upstream only scanout/shared ones, the rest stay GL textures Venus cannot import (Android's
@@ -163,5 +167,6 @@ mkdir -p "$BK"
 install -m 644 "$NEWLIB" "$OLDLIB.new" && mv -f "$OLDLIB.new" "$OLDLIB"
 install -m 755 "$NEWSRV" "$SERVER.new" && mv -f "$SERVER.new" "$SERVER"
 ldconfig
-echo "Installed: $OLDLIB and $SERVER (Debian's copies in $BK)."
+grep -aq 'gbos86-virgl: build' "$OLDLIB" || die "the installed library is not the patched build"
+echo "Installed: $OLDLIB and $SERVER (Debian's copies in $BK). Build: $(grep -ao 'gbos86-virgl: build [0-9TZ]*' "$OLDLIB" | head -1)"
 echo "Restart the VMs that use virtio-gl (qm stop VMID; qm start VMID). To undo: bash $0 --revert"
