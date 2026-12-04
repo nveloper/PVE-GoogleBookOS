@@ -601,6 +601,19 @@ fi
 # wheel = swipe) and QEMU's keyboards into one uinput keyboard. Log: logs/boot-N/vminput.txt. VM_INPUT=0 in gbos.cfg disables it.
 # Virtual machine without a battery: Android shows 0%. At boot_completed the battery service is told 100%, AC, full; present
 # goes last, since present with level 0 would shut Android down at once. Lost on reboot, so it runs every boot. VM_BATTERY=0 disables.
+# Virtual machine screen size (wm size/density, kept in settings): 2420x1668 @ 280 dpi with a real GPU passed through,
+# 1210x834 @ 140 dpi on virtio-gpu (SwiftShader, CPU rendering). Applied at boot_completed only when the kind changed since the
+# last time (marker /data/local/tmp/.gbos_vm_size), so a size set by hand stays. VM_SIZE=0 disables, VM_SIZE=WxH@DPI forces one.
+GBOS_VM_SIZE_START= GBOS_VM_W= GBOS_VM_D=
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_SIZE:-auto}" != 0 ]; then
+  case ${VM_SIZE:-auto} in
+    *x*@*) GBOS_VM_W=${VM_SIZE%@*}; GBOS_VM_D=${VM_SIZE#*@} ;;
+    *) if ls -d ${SYSFS:-/sys}/bus/virtio/drivers/virtio_gpu/virtio[0-9]* >/dev/null 2>&1; then GBOS_VM_W=1210x834; GBOS_VM_D=140
+       else GBOS_VM_W=2420x1668; GBOS_VM_D=280; fi ;;
+  esac
+  GBOS_VM_SIZE_START='    start gbos_vm_size'
+  log "hook: VM: screen $GBOS_VM_W @ $GBOS_VM_D dpi at boot_completed when changed (VM_SIZE=0 disables)"
+fi
 GBOS_VM_BATT_START=
 if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_BATTERY:-1}" != 0 ] \
    && ! grep -qs Battery ${SYSFS:-/sys}/class/power_supply/*/type; then
@@ -1089,6 +1102,7 @@ $GBOS_CAMERA_CAPTURE_START
 $GBOS_VM_NOBT_START
 $GBOS_VM_SCREEN_START
 $GBOS_VM_BATT_START
+$GBOS_VM_SIZE_START
     start gbos_talkback
     start gbos_iptsd
     $SURFACESTART
@@ -1223,6 +1237,14 @@ service gbos_talkback /system/bin/sh -c "[ '$ACCESSIBILITY' = talkback ] || exit
 
 # VM without a Bluetooth controller (see GBOS_VM_NOBT_START): switch Bluetooth off for good.
 service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings put global bluetooth_on 0"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# VM screen size (see GBOS_VM_SIZE_START).
+service gbos_vm_size /system/bin/sh -c "grep -qx '$GBOS_VM_W@$GBOS_VM_D' /data/local/tmp/.gbos_vm_size && exit 0; sleep 2; wm size $GBOS_VM_W && wm density $GBOS_VM_D && echo '$GBOS_VM_W@$GBOS_VM_D' > /data/local/tmp/.gbos_vm_size"
     user root
     group root
     seclabel u:r:shell:s0
