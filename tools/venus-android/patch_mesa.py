@@ -20,3 +20,20 @@ if NEW not in s:
     print('patched', P)
 else:
     print('already patched', P)
+
+# Diagnostics while Venus on gbOS86 is being brought up: Mesa drops MESA_LOG_DEBUG lines in a release build, and the
+# debug.mesa.vn.debug property did not reach SurfaceFlinger, so log Venus's lines as errors and always enable VN_DEBUG=init,result
+# (init: once per VkInstance; result: only failing VkResults). Remove once Venus works.
+P2 = 'src/virtio/vulkan/vn_common.c'
+s = open(P2).read()
+O1 = '   mesa_log_v(MESA_LOG_DEBUG, "MESA-VIRTIO", format, ap);'
+N1 = '   mesa_log_v(MESA_LOG_ERROR, "MESA-VIRTIO", format, ap); /* gbos86 */'
+O2 = '      parse_debug_string(os_get_option("VN_DEBUG"), vn_debug_options);\n'
+N2 = O2 + '   vn_env.debug |= VN_DEBUG_INIT | VN_DEBUG_RESULT; /* gbos86 */\n'
+if N1 not in s:
+    assert s.count(O1) == 1 and s.count(O2) == 1, 'vn_common.c anchors changed'
+    s = s.replace(O1, N1).replace(O2, N2)
+    open(P2, 'w').write(s)
+    print('patched', P2)
+else:
+    print('already patched', P2)
