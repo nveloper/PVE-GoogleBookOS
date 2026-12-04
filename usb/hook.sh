@@ -612,7 +612,8 @@ fi
 # Virtual machine: the screen timeout switches the virtual display off and the console only shows QEMU's "Display output is not active."
 # There is no panel to save, so the timeout is set to the maximum at boot_completed, once per /data (a later change in Settings sticks;
 # live /data is empty on every boot). VM_SCREEN_OFF=1 in gbos.cfg keeps Android's own timeout.
-# Virtual machine: adb over TCP 5555 (the VM has no USB cable). At boot_completed: debugging on, adbd on port 5555, restarted; what
+# Virtual machine: adb over TCP 5555 (the VM has no USB cable). At boot_completed: debugging on, adbd on port 5555 on every address
+# (Googlebook OS sets service.adb.listen_addrs=tcp:localhost:5555, so adb was reachable only from inside), restarted; what
 # happened (props, adbd, the listening socket, firewall rules, adbd's log) goes to logs/boot-N/adb.txt. adbd keeps its key check:
 # the first connection from a computer has to be allowed on the VM's screen. VM_ADB=0 in gbos.cfg disables it.
 GBOS_VM_ADB_START=
@@ -1299,7 +1300,7 @@ service gbos_vminput /system/bin/sh -c "exec /postinstall/gbos/gbos_vminput >> /
     disabled
 
 # VM: adb over TCP (see GBOS_VM_ADB_START). No shell variables: init expands them ($N is the hook's, filled in now).
-service gbos_vm_adb /system/bin/sh -c "exec > /postinstall/gbos/logs/boot-$N/adb.txt 2>&1; sleep 5; settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; setprop persist.sys.usb.config adb; setprop sys.usb.config adb; setprop ctl.restart adbd; sleep 4; echo == props; getprop | grep -iE 'adb|usb.config|usb.state|init.svc.adbd'; echo == adbd; ps -A | grep -i adbd; echo == listening 5555 = :15B3; grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6; echo == firewall; iptables -S 2>&1 | grep -iE '5555|adb' ; echo == adbd log; logcat -d -s adbd:V | tail -40"
+service gbos_vm_adb /system/bin/sh -c "exec > /postinstall/gbos/logs/boot-$N/adb.txt 2>&1; sleep 5; settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; setprop persist.sys.usb.config adb; setprop sys.usb.config adb; setprop service.adb.listen_addrs tcp:5555; setprop ctl.restart adbd; sleep 4; echo == props; getprop | grep -iE 'adb|usb.config|usb.state|init.svc.adbd'; echo == adbd; ps -A | grep -i adbd; echo == listening 5555 = :15B3; grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6; echo == firewall; iptables -S 2>&1 | grep -iE '5555|adb' ; echo == adbd log; logcat -d -s adbd:V | tail -40"
     user root
     group root
     seclabel u:r:shell:s0
