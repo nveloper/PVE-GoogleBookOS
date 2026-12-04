@@ -104,9 +104,7 @@ assert s.count(old) == 1
 s = s.replace(old, old + """   if (!bo) { /* gbos86: tools/pve_virgl_venus.sh */
       int e = errno;
       bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0, gbm_format, gbm_flags | GBM_BO_USE_RENDERING);
-      if (!bo)
-         fprintf(stderr, "gbos86-virgl: gbm_bo_create %ux%u fourcc 0x%x flags 0x%x failed: errno %d, then %d with RENDERING\\n",
-                 gr->base.width0, gr->base.height0, gbm_format, gbm_flags, e, errno);
+      (void)e;
    }
 """)
 if "#include <errno.h>" not in s:
@@ -184,44 +182,6 @@ assert s.count(old2) == 2, s.count(old2)
 s = s.replace(old2, """   if (is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) && res->base.target != PIPE_BUFFER)
       return 0; /* gbos86: CPU-only YUV texture kept in guest memory */
 """ + old2)
-open(p, "w").write(s)
-PY
-# Bring-up diagnostics: why a vrend resource did not get a gbm buffer (then it cannot be exported to Venus).
-python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm log patch does not apply"
-import sys, re
-p = sys.argv[1]; s = open(p).read()
-a = s.index("static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)")
-b = s.index("#else", a)
-body = s[a:b]
-n = [0]
-def rep(m):
-    n[0] += 1
-    return ('%s{ fprintf(stderr, "gbos86-virgl: no gbm for res: step %d target %%d %%ux%%u fmt %%u bind 0x%%x\\n", '
-            '(int)gr->base.target, gr->base.width0, gr->base.height0, format, gr->base.bind); return; }\n' % (m.group(1), n[0]))
-body2 = re.sub(r'^( +)return;\n', rep, body, flags=re.M)
-assert n[0] >= 6, n[0]
-s = s[:a] + body2 + s[b:]
-if "#include <stdio.h>" not in s:
-    s = "#include <stdio.h>\n" + s
-open(p, "w").write(s)
-PY
-# Bring-up diagnostics (journalctl | grep gbos86-virgl): every resource handed to a Venus context, and why one is not.
-python3 - "$W/src/src/proxy/proxy_context.c" <<'PY' || die "virglrenderer source changed: proxy log patch does not apply"
-import sys
-p = sys.argv[1]; s = open(p).read()
-old = "   /* avoid importing resources created from RENDER_CONTEXT_OP_CREATE_RESOURCE */\n   if (proxy_context_resource_find(ctx, res_id))\n      return;\n"
-assert s.count(old) == 1
-s = s.replace(old, old.replace("      return;\n", "      return;\n") + """   fprintf(stderr, "gbos86-virgl: attach res %u fd_type %d pipe %d map_size %llu\\n", res_id, (int)res->fd_type,
-           res->pipe_resource != NULL, (unsigned long long)res->map_size);
-""")
-old2 = '      proxy_log("failed to attach res %d with fd_type %d", res_id, res->fd_type);\n'
-assert s.count(old2) == 1
-s = s.replace(old2, old2 + '      fprintf(stderr, "gbos86-virgl: res %u NOT attached: fd_type %d\\n", res_id, (int)res->fd_type);\n')
-old3 = '         proxy_log("exported res %d to unexpected fd_type %d", res_id, res_fd_type);\n'
-assert s.count(old3) == 1
-s = s.replace(old3, old3 + '         fprintf(stderr, "gbos86-virgl: res %u NOT attached: export gave fd_type %d\\n", res_id, (int)res_fd_type);\n')
-if "#include <stdio.h>" not in s:
-    s = "#include <stdio.h>\n" + s
 open(p, "w").write(s)
 PY
 meson setup "$W/b" "$W/src" --prefix=/usr --libdir="$LIBDIR" --libexecdir=/usr/libexec --buildtype=release \

@@ -320,15 +320,21 @@ gbos_configure_boot_debug() {
   GBOS_LOGCAT_START=
   GBOS_DEBUG_DIAGNOSTIC_START=
   GBOS_DRM_DEBUG_STOP=
-  # Venus is new: keep logcat on those boots (logs/boot-N/logcat.txt) until it is known to work. VENUS_LOGCAT=0 turns it off.
+  # Venus diagnostics on demand: VENUS_LOGCAT=1 in gbos.cfg keeps logcat on Venus boots (logs/boot-N/logcat.txt)
   # ... and Venus's own init/error lines (tag MESA-VIRTIO, debug level, which a user build drops unless log.tag allows it) in it:
   # debug.mesa.vn.debug is Mesa's VN_DEBUG.
+  # Venus boots: SurfaceFlinger's layer caching (the "Planner" flattener) re-creates its cached-set buffers whenever the screen
+  # changes, and every new buffer here is a host gbm BO plus a Venus import: about 11 allocations a second while streaming (VM 115,
+  # 2026-12-04). It only saves power on phones, so it is off. VENUS_LAYER_CACHING=1 keeps it.
   GBOS_VENUS_PROPS=
-  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-1}" = 1 ]; then
+  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LAYER_CACHING:-0}" != 1 ]; then
+    GBOS_VENUS_PROPS='    setprop debug.sf.enable_layer_caching 0'
+  fi
+  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
-    GBOS_VENUS_PROPS='    setprop debug.mesa.vn.debug init,result
+    GBOS_VENUS_PROPS="$GBOS_VENUS_PROPS
     setprop log.tag.MESA-VIRTIO V
-    setprop log.tag.MESA V'
+    setprop log.tag.MESA V"
   fi
   if [ "${DEBUG_LOGS:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
