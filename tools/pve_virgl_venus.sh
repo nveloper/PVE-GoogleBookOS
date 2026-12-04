@@ -29,7 +29,7 @@ VER=$(dpkg-query -W -f '${Version}' libvirglrenderer1 2>/dev/null) || die "libvi
 UP=${VER%%-*}; UP=${UP#*:}
 dpkg -s virgl-server >/dev/null 2>&1 || apt-get install -y virgl-server
 echo "== virglrenderer $UP (Debian $VER) with Venus + minigbm_allocation"
-apt-get install -y --no-install-recommends git meson ninja-build pkg-config gcc python3-yaml \
+apt-get install -y --no-install-recommends git meson ninja-build pkg-config gcc libc6-dev python3-yaml \
   libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev libva-dev >/dev/null
 
 W=$(mktemp -d /var/tmp/gbos86-virgl.XXXXXX)
