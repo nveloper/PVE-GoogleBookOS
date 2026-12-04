@@ -80,6 +80,25 @@ assert s.count(old2) == 1
 s = s.replace(old2, "   flags |= GBM_BO_USE_LINEAR; /* gbos86: tools/pve_virgl_venus.sh */\n")
 open(p, "w").write(s)
 PY
+# Bring-up diagnostics (journalctl | grep gbos86-virgl): every resource handed to a Venus context, and why one is not.
+python3 - "$W/src/src/proxy/proxy_context.c" <<'PY' || die "virglrenderer source changed: proxy log patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = "   /* avoid importing resources created from RENDER_CONTEXT_OP_CREATE_RESOURCE */\n   if (proxy_context_resource_find(ctx, res_id))\n      return;\n"
+assert s.count(old) == 1
+s = s.replace(old, old.replace("      return;\n", "      return;\n") + """   fprintf(stderr, "gbos86-virgl: attach res %u fd_type %d pipe %d map_size %llu\\n", res_id, (int)res->fd_type,
+           res->pipe_resource != NULL, (unsigned long long)res->map_size);
+""")
+old2 = '      proxy_log("failed to attach res %d with fd_type %d", res_id, res->fd_type);\n'
+assert s.count(old2) == 1
+s = s.replace(old2, old2 + '      fprintf(stderr, "gbos86-virgl: res %u NOT attached: fd_type %d\\n", res_id, (int)res->fd_type);\n')
+old3 = '         proxy_log("exported res %d to unexpected fd_type %d", res_id, res_fd_type);\n'
+assert s.count(old3) == 1
+s = s.replace(old3, old3 + '         fprintf(stderr, "gbos86-virgl: res %u NOT attached: export gave fd_type %d\\n", res_id, (int)res_fd_type);\n')
+if "#include <stdio.h>" not in s:
+    s = "#include <stdio.h>\n" + s
+open(p, "w").write(s)
+PY
 meson setup "$W/b" "$W/src" --prefix=/usr --libdir="$LIBDIR" --libexecdir=/usr/libexec --buildtype=release \
   -Dvenus=true -Dminigbm_allocation=true -Dvideo=true -Dtests=false > "$W/setup.log" 2>&1 \
   || { tail -30 "$W/setup.log"; die "meson setup failed"; }
