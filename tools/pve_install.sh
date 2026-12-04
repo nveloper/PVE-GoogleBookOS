@@ -11,6 +11,8 @@
 #   --disk-size GB (asked; 64)  --cores N (6)  --memory MB (8192)  --bridge vmbr0  --name NAME
 #   --ref REF         branch or tag of the repository (main)
 #   -y                don't ask
+#   --update VMID     an installed VM: copy this repository's (--ref) scripts and binaries (hook.sh, gbos_vminput, ...) onto
+#                     its disk. No Google download, no rebuild; the VM must be shut down (asked). Old files: gbos/.pre-update/
 #   --detach VMID     after the install: remove the installer stick from the (stopped) VM and free its space
 #   --build-only DIR  only build DIR/gbOS86.img, create no VM (needs no Proxmox VE)
 #
@@ -21,7 +23,7 @@ set -euo pipefail
 REPO=https://github.com/nveloper/PVE-GoogleBookOS
 NEED_GB=13
 VMID= STORAGE= WORKDIR= SIZE= CORES=6 MEM=8192 BRIDGE=vmbr0 NAME= REF=main YES=0 DETACH= BUILD_ONLY=
-W= WORKVOL= STICKVOL= MNT= LINK= DONE=0 CREATED=0 STICK=
+UPDATE= LOOP= W= WORKVOL= STICKVOL= MNT= LINK= DONE=0 CREATED=0 STICK=
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -40,6 +42,7 @@ cleanup() {
   fi
   # The temporary work disk and, unless the VM is complete, the link and the stick.
   if [ -z "$LINK" ]; then :; elif [ "$DONE" = 0 ] || [ -n "$WORKVOL" ]; then rm -f "$LINK"; fi
+  [ -z "$LOOP" ] || { mountpoint -q "$MNT" 2>/dev/null && umount "$MNT"; losetup -d "$LOOP"; }
   if [ -n "$MNT" ]; then
     if mountpoint -q "$MNT"; then umount "$MNT" || echo "WARNING: $MNT is still mounted" >&2; fi
     rmdir "$MNT" 2>/dev/null
@@ -73,6 +76,60 @@ detach() {
     if [ -L "$f" ]; then rmdir "$(readlink "$f")" 2>/dev/null || true; rm -f "$f"; else rmdir "$f" 2>/dev/null || true; fi
   fi
   echo "VM $VMID: stick removed. It now boots from its own disk."
+}
+
+# --update: the installed system lives in GBOSSYS (partition 2, FAT32) of the VM's install disk (sata0, or the args NVMe drive).
+update() {
+  local dev vol f n=0 st a
+  [[ $VMID =~ ^[0-9]+$ ]] || die "--update needs a VM number"
+  qm config "$VMID" >/dev/null 2>&1 || die "no VM $VMID"
+  st=$(qm status "$VMID" | awk '{print $2}')
+  if [ "$st" != stopped ]; then
+    if [ $YES = 0 ]; then
+      read -r -p "VM $VMID is $st. Shut it down now? [y/N] " a </dev/tty || die "no terminal: add -y"
+      case $a in y|Y|yes) ;; *) exit 1;; esac
+    fi
+    qm shutdown "$VMID" --timeout 120 || qm stop "$VMID" || die "cannot stop VM $VMID"
+  fi
+  vol=$(qm config "$VMID" | sed -n 's/^sata0: \([^,]*\).*/\1/p')
+  if [ -n "$vol" ]; then
+    case $vol in /*) dev=$vol;; *) pvesm path "$vol" >/dev/null || die "unknown volume $vol"; dev=$(pvesm path "$vol");; esac
+  else dev=$(qm config "$VMID" | sed -nE 's/.*-drive file=([^ ,]*),[^ ]*id=gbnvme.*/\1/p'); fi
+  [ -n "$dev" ] || die "VM $VMID has no gbOS86 install disk (sata0 or the args NVMe drive)"
+  [ -e "$dev" ] || lvchange -ay "$dev" 2>/dev/null || true
+  [ -e "$dev" ] || die "$dev does not exist (is the storage active?)"
+
+  say "1/3 Repository ($REF)"
+  W=$(mktemp -d /var/tmp/gbos86-update.XXXXXX)
+  curl -fL --retry 5 -o "$W/src.tgz" "$REPO/archive/$REF.tar.gz" || die "cannot download $REPO ($REF)"
+  mkdir "$W/src"; tar -xzf "$W/src.tgz" -C "$W/src" --strip-components=1
+  local files; files=$(sed -n 's/^FILES="\(.*\)"$/\1/p' "$W/src/usb/install.sh" | head -1)
+  [ -n "$files" ] || die "cannot read the file list from usb/install.sh"
+  files="$files gbos_fp gbos86-updater.apk"
+
+  say "2/3 Opening the VM disk"
+  LOOP=$(losetup --find --show -P "$dev") || die "losetup $dev failed"
+  udevadm settle 2>/dev/null || true
+  [ "$(blkid -s LABEL -o value "${LOOP}p2" 2>/dev/null)" = GBOSSYS ] || die "partition 2 of $dev is not GBOSSYS: is gbOS86 installed on this VM?"
+  MNT=$(mktemp -d /run/gbos86.XXXXXX)
+  mount -t vfat -o noatime "${LOOP}p2" "$MNT" || die "cannot mount GBOSSYS"
+  [ -f "$MNT/gbos/hook.sh" ] || die "no gbos/hook.sh on GBOSSYS"
+
+  say "3/3 Copying"
+  mkdir -p "$MNT/gbos/.pre-update"
+  for f in $files; do
+    case $f in super.img|super.layout) continue;; esac
+    [ -f "$W/src/usb/$f" ] || continue
+    if [ -f "$MNT/gbos/$f" ] && cmp -s "$W/src/usb/$f" "$MNT/gbos/$f"; then continue; fi
+    [ ! -f "$MNT/gbos/$f" ] || cp "$MNT/gbos/$f" "$MNT/gbos/.pre-update/$f"
+    cp "$W/src/usb/$f" "$MNT/gbos/$f.new" && mv -f "$MNT/gbos/$f.new" "$MNT/gbos/$f" || die "copying $f failed"
+    echo "  updated $f"; n=$((n + 1))
+  done
+  sync; umount "$MNT"; losetup -d "$LOOP"; LOOP=; rmdir "$MNT"; MNT=
+  DONE=1
+  if [ $n = 0 ]; then echo "VM $VMID is already up to date ($REF)."; else
+    echo "VM $VMID: $n file(s) updated from $REF. The previous ones are in gbos/.pre-update/."; fi
+  if [ "$st" != stopped ]; then qm start "$VMID" && echo "VM $VMID started."; fi
 }
 
 # Local directories first; network mounts are only used with --workdir (the stick stays there).
@@ -163,7 +220,7 @@ main() {
     [ $# -ge 2 ] || die "$1: unknown option, or its value is missing"
     case $1 in
       --vmid) VMID=$2;; --storage) STORAGE=$2;; --workdir) WORKDIR=$2;; --disk-size) SIZE=$2;; --cores) CORES=$2;;
-      --memory) MEM=$2;; --bridge) BRIDGE=$2;; --name) NAME=$2;; --ref) REF=$2;; --detach) DETACH=1; VMID=$2;;
+      --memory) MEM=$2;; --bridge) BRIDGE=$2;; --name) NAME=$2;; --ref) REF=$2;; --detach) DETACH=1; VMID=$2;; --update) UPDATE=1; VMID=$2;;
       --build-only) BUILD_ONLY=$2;;
       *) die "unknown option $1";;
     esac
@@ -185,6 +242,7 @@ main() {
   [ "$(id -u)" = 0 ] || die "run this as root on the Proxmox VE node"
   command -v qm >/dev/null || die "this is not a Proxmox VE node"
   [ -z "$DETACH" ] || { DONE=1; detach; exit 0; }
+  [ -z "$UPDATE" ] || { update; exit 0; }
   case $(pveversion 2>/dev/null) in pve-manager/[1-8].*) die "Proxmox VE 9 or newer is needed (busybox)";; esac
   grep -m1 -qw avx2 /proc/cpuinfo || die "this CPU has no AVX2: Google's OS cannot run"
 

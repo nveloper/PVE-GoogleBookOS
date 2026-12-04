@@ -84,7 +84,7 @@ run qm create "$VMID" --name "$NAME" --ostype l26 --machine q35 --bios ovmf --cp
   --cores "$CORES" --sockets 1 --memory "$MEM" --balloon 0 \
   --efidisk0 "$STORAGE:1,efitype=4m,pre-enrolled-keys=0" \
   --net0 "e1000e,bridge=$BRIDGE" --audio0 device=ich9-intel-hda,driver=none \
-  --serial0 socket --tablet 0 --onboot 0 \
+  --serial0 socket --tablet 1 --onboot 0 \
   --description "gbOS86 ($GPU). Created by tools/pve_create_vm.sh; see docs/proxmox-ve.md. Install-target serial: $SERIAL"
 
 case $GPU in

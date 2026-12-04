@@ -69,7 +69,7 @@ sata0: <storage>:64,ssd=1,discard=on
 net0: e1000e=...,bridge=vmbr0
 audio0: device=ich9-intel-hda,driver=none
 serial0: socket
-tablet: 0
+tablet: 1
 boot: order=sata0
 ostype: l26
 ```
@@ -88,8 +88,9 @@ ostype: l26
   - Android는 이더넷을 그대로 인식하지만, Wi-Fi가 없다는 이유로 설정 마법사 일부가 이상하게 동작할 수 있습니다 (미검증).
 - **오디오는 `ich9-intel-hda`.** Google 오디오 HAL은 ALSA 카드 id `PCH`를 찾습니다.
   - QEMU HDA의 카드 id가 다르면 소리가 안 납니다. `audio0`의 `driver=none`은 호스트 출력이 없다는 뜻이고, 소리가 꼭 필요하지 않다면 이 항목을 빼도 됩니다.
-- **`tablet: 0`.** QEMU USB 태블릿(PVE 기본값)은 Android에서 `ROTARY_ENCODER`로 분류돼 포인터로 쓸 수 없습니다(클릭이 안 됨).
-  끄면 PS/2 마우스가 `MOUSE`로 잡혀 noVNC 콘솔에서 상대 좌표 마우스로 동작합니다. 패스스루 노드에서는 실제 USB 키보드·마우스를 넘기세요.
+- **`tablet: 1`** (PVE 기본값, 웹 UI 옵션 → "Use tablet for pointer"). QEMU USB 태블릿은 그대로는 Android 포인터가 아니라서,
+  이미지의 `gbos_vminput`(VM에서만 실행)이 이를 터치스크린으로 바꿉니다: 콘솔 커서 위치를 클릭하면 그 자리가 터치되고, 오른쪽 클릭 = 뒤로,
+  가운데 = 홈, 휠 = 스와이프. 콘솔 키보드도 같은 브리지가 받아 일반 키보드로 넘깁니다. 로그 `logs/boot-N/vminput.txt`, 끄기 `VM_INPUT=0`.
 - **절전(S3) 안 함.** 화면이 꺼지면 Android가 S3에 들어가는데, S3에 들어간 게스트는 키보드나 마우스로 깨어나지 않고 호스트에서
   `qm resume`해야 합니다. 그래서 `hook.sh`가 하이퍼바이저를 감지하면 커널 wakelock(`gbos_vm_no_suspend`)을 잡아 절전을 막습니다.
   `gbos.cfg`의 `VM_SUSPEND=1`로 되돌릴 수 있습니다.

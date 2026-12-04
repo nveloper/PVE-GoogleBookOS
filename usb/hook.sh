@@ -596,6 +596,15 @@ if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_SCREEN_OFF:-0}" 
   log "hook: VM: screen timeout raised to the maximum at boot_completed (VM_SCREEN_OFF=1 keeps Android's)"
 fi
 
+# Virtual machine: QEMU's absolute pointer (PVE `tablet: 1`) is not a pointer for Android, and the console keyboard is re-emitted
+# too. gbos_vminput (vminput/gbos_vminput.c) turns the tablet into a touchscreen (click = touch at the cursor, right = Back,
+# wheel = swipe) and QEMU's keyboards into one uinput keyboard. Log: logs/boot-N/vminput.txt. VM_INPUT=0 in gbos.cfg disables it.
+GBOS_VM_INPUT_START=
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_INPUT:-1}" != 0 ] && [ -x $G/gbos_vminput ]; then
+  GBOS_VM_INPUT_START='    start gbos_vminput'
+  log "hook: VM: console input bridge gbos_vminput queued (VM_INPUT=0 disables)"
+fi
+
 gbos_configure_boot_debug
 gbos_configure_kvm_trace
 if [ "${DEBUG_LOGS:-0}" = 1 ]; then
@@ -1046,6 +1055,7 @@ $GBOS_GPU_IRQ_LINK
 on post-fs-data
 $IDCRC
 on boot
+$GBOS_VM_INPUT_START
     setprop persist.zygote.zygote_next.start_on_boot false
     start gbos_nativezygote
 on property:sys.boot_completed=1
@@ -1208,6 +1218,13 @@ service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings 
     group root
     seclabel u:r:shell:s0
     oneshot
+    disabled
+
+# VM console input bridge (see GBOS_VM_INPUT_START).
+service gbos_vminput /system/bin/sh -c "exec /postinstall/gbos/gbos_vminput >> /postinstall/gbos/logs/boot-$N/vminput.txt 2>&1"
+    user root
+    group root input uhid
+    seclabel u:r:shell:s0
     disabled
 
 # VM: no automatic screen-off (see GBOS_VM_SCREEN_START). Users 0 and 10, as gbos_skip_setup. No shell variables: init expands them.
