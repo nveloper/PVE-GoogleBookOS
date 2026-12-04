@@ -36,6 +36,35 @@ W=$(mktemp -d /var/tmp/gbos86-virgl.XXXXXX)
 trap 'rm -rf "$W"' EXIT
 git clone -q --depth 1 --branch "$UP" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$W/src" 2>/dev/null \
   || die "cannot fetch virglrenderer $UP"
+# QEMU (PVE's egl-headless) hands virglrenderer its own EGL display (vrend_winsys_init_external), and that path never opens gbm, so
+# -Dminigbm_allocation alone changes nothing: vrend still allocates plain GL textures that cannot be exported. Open gbm there too
+# (a render node of its own); the buffers are then gbm BOs imported into QEMU's EGL as dma-buf EGLImages, exportable to Venus.
+python3 - "$W/src/src/vrend_winsys.c" <<'PY' || die "virglrenderer source changed: patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = """      egl = virgl_egl_init_external(egl_display);
+      if (!egl)
+         return -1;
+"""
+assert s.count(old) == 1
+s = s.replace(old, old + """#ifdef ENABLE_GBM
+      if (!gbm)
+         gbm = virgl_gbm_init(-1); /* gbos86: tools/pve_virgl_venus.sh */
+#endif
+""")
+old2 = """   } else if (use_context == CONTEXT_EGL_EXTERNAL) {
+      free(egl);
+      egl = NULL;
+      use_context = CONTEXT_NONE;
+"""
+assert s.count(old2) == 1
+s = s.replace(old2, old2 + """      if (gbm) {
+         virgl_gbm_fini(gbm);
+         gbm = NULL;
+      }
+""")
+open(p, "w").write(s)
+PY
 meson setup "$W/b" "$W/src" --prefix=/usr --libdir="$LIBDIR" --libexecdir=/usr/libexec --buildtype=release \
   -Dvenus=true -Dminigbm_allocation=true -Dvideo=true -Dtests=false > "$W/setup.log" 2>&1 \
   || { tail -30 "$W/setup.log"; die "meson setup failed"; }
