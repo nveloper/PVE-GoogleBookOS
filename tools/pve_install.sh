@@ -23,7 +23,7 @@ set -euo pipefail
 REPO=https://github.com/nveloper/PVE-GoogleBookOS
 NEED_GB=13
 VMID= STORAGE= WORKDIR= SIZE= CORES=6 MEM=8192 BRIDGE=vmbr0 NAME= REF=main YES=0 DETACH= BUILD_ONLY=
-UPDATE= LOOP= W= WORKVOL= STICKVOL= MNT= LINK= DONE=0 CREATED=0 STICK=
+UPDATE= LOOP= RBDDEV= W= WORKVOL= STICKVOL= MNT= LINK= DONE=0 CREATED=0 STICK=
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -43,6 +43,7 @@ cleanup() {
   # The temporary work disk and, unless the VM is complete, the link and the stick.
   if [ -z "$LINK" ]; then :; elif [ "$DONE" = 0 ] || [ -n "$WORKVOL" ]; then rm -f "$LINK"; fi
   [ -z "$LOOP" ] || { mountpoint -q "$MNT" 2>/dev/null && umount "$MNT"; losetup -d "$LOOP"; }
+  [ -z "$RBDDEV" ] || rbd unmap "$RBDDEV" || echo "WARNING: unmap it yourself: rbd unmap $RBDDEV" >&2
   if [ -n "$MNT" ]; then
     if mountpoint -q "$MNT"; then umount "$MNT" || echo "WARNING: $MNT is still mounted" >&2; fi
     rmdir "$MNT" 2>/dev/null
@@ -90,12 +91,23 @@ update() {
       case $a in y|Y|yes) ;; *) exit 1;; esac
     fi
     qm shutdown "$VMID" --timeout 120 || qm stop "$VMID" || die "cannot stop VM $VMID"
+    echo "VM $VMID stopped (if this stops with an error: qm start $VMID)"
   fi
   vol=$(qm config "$VMID" | sed -n 's/^sata0: \([^,]*\).*/\1/p')
   if [ -n "$vol" ]; then
     case $vol in /*) dev=$vol;; *) pvesm path "$vol" >/dev/null || die "unknown volume $vol"; dev=$(pvesm path "$vol");; esac
   else dev=$(qm config "$VMID" | sed -nE 's/.*-drive file=([^ ,]*),[^ ]*id=gbnvme.*/\1/p'); fi
   [ -n "$dev" ] || die "VM $VMID has no gbOS86 install disk (sata0 or the args NVMe drive)"
+  # Ceph RBD without krbd: pvesm path gives rbd:POOL/IMAGE:conf=...:id=...:keyring=...; map it as a block device.
+  if [[ $dev == rbd:* ]]; then
+    local r=${dev#rbd:} spec o ra=()
+    spec=${r%%:*}
+    for o in $(tr ':' ' ' <<<"${r#*:}"); do
+      case $o in conf=*) ra+=(--conf "${o#conf=}");; id=*) ra+=(--id "${o#id=}");; keyring=*) ra+=(--keyring "${o#keyring=}");; esac
+    done
+    RBDDEV=$(rbd map "$spec" "${ra[@]}") || die "rbd map $spec failed"
+    dev=$RBDDEV
+  fi
   [ -e "$dev" ] || lvchange -ay "$dev" 2>/dev/null || true
   [ -e "$dev" ] || die "$dev does not exist (is the storage active?)"
 
@@ -126,6 +138,7 @@ update() {
     echo "  updated $f"; n=$((n + 1))
   done
   sync; umount "$MNT"; losetup -d "$LOOP"; LOOP=; rmdir "$MNT"; MNT=
+  [ -z "$RBDDEV" ] || { rbd unmap "$RBDDEV"; RBDDEV=; }
   DONE=1
   if [ $n = 0 ]; then echo "VM $VMID is already up to date ($REF)."; else
     echo "VM $VMID: $n file(s) updated from $REF. The previous ones are in gbos/.pre-update/."; fi
