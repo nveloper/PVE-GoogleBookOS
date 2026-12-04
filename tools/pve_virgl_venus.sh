@@ -66,15 +66,15 @@ s = s.replace(old2, old2 + """      if (gbm) {
 open(p, "w").write(s)
 PY
 # Which vrend resources get a gbm buffer: upstream only scanout/shared ones, the rest stay GL textures Venus cannot import (Android's
-# gralloc buffers are mostly texture/render targets: SurfaceFlinger aborts "Failed to create a valid texture"). Take every 2D
-# render-target/texture resource through gbm, and linear: the guest's gralloc describes virgl buffers as linear, while the host's
+# gralloc buffers are mostly texture/render targets: SurfaceFlinger aborts "Failed to create a valid texture"; CPU-written ones then
+# end Venus's ring with "invalid res_id" and vn_relax aborts). Take every 2D resource gbm can hold through gbm, and linear: the guest's gralloc describes virgl buffers as linear, while the host's
 # gbm would otherwise pick a tiled AMD layout that Venus's image import does not match.
 python3 - "$W/src/src/vrend_winsys_gbm.c" <<'PY' || die "virglrenderer source changed: gbm patch does not apply"
 import sys
 p = sys.argv[1]; s = open(p).read()
 old = "   return (flags & (VIRGL_RES_BIND_SCANOUT | VIRGL_RES_BIND_SHARED)) != 0;\n"
 assert s.count(old) == 1
-s = s.replace(old, "   /* gbos86: tools/pve_virgl_venus.sh */\n   return (flags & (VIRGL_RES_BIND_SCANOUT | VIRGL_RES_BIND_SHARED |\n                    VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW)) != 0;\n")
+s = s.replace(old, "   (void)flags; /* gbos86: tools/pve_virgl_venus.sh: every 2D resource, so Venus can import any of them */\n   return true;\n")
 old2 = "   if (virgl_bind_flags & VIRGL_BIND_LINEAR)\n      flags |= GBM_BO_USE_LINEAR;\n"
 assert s.count(old2) == 1
 s = s.replace(old2, "   flags |= GBM_BO_USE_LINEAR; /* gbos86: tools/pve_virgl_venus.sh */\n")
