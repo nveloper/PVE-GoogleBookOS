@@ -80,6 +80,25 @@ assert s.count(old2) == 1
 s = s.replace(old2, "   flags |= GBM_BO_USE_LINEAR; /* gbos86: tools/pve_virgl_venus.sh */\n")
 open(p, "w").write(s)
 PY
+# Bring-up diagnostics: why a vrend resource did not get a gbm buffer (then it cannot be exported to Venus).
+python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm log patch does not apply"
+import sys, re
+p = sys.argv[1]; s = open(p).read()
+a = s.index("static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)")
+b = s.index("#else", a)
+body = s[a:b]
+n = [0]
+def rep(m):
+    n[0] += 1
+    return ('%s{ fprintf(stderr, "gbos86-virgl: no gbm for res: step %d target %%d %%ux%%u fmt %%u bind 0x%%x\\n", '
+            '(int)gr->base.target, gr->base.width0, gr->base.height0, format, gr->base.bind); return; }\n' % (m.group(1), n[0]))
+body2 = re.sub(r'^( +)return;\n', rep, body, flags=re.M)
+assert n[0] >= 6, n[0]
+s = s[:a] + body2 + s[b:]
+if "#include <stdio.h>" not in s:
+    s = "#include <stdio.h>\n" + s
+open(p, "w").write(s)
+PY
 # Bring-up diagnostics (journalctl | grep gbos86-virgl): every resource handed to a Venus context, and why one is not.
 python3 - "$W/src/src/proxy/proxy_context.c" <<'PY' || die "virglrenderer source changed: proxy log patch does not apply"
 import sys
