@@ -113,6 +113,19 @@ if "#include <errno.h>" not in s:
     s = "#include <errno.h>\n" + s
 open(p, "w").write(s)
 PY
+# Reading a gbm-backed resource back to the guest (TRANSFER_FROM_HOST: screencap, the video encoder's CPU read) went through GL
+# (glReadPixels on the EGLImage) whenever the resource also had an EGLImage, and returned zeros for what Venus (another process,
+# RADV) had rendered into the dma-buf: screencap was empty and screenrecord recorded black frames. Read the gbm BO directly.
+python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm read-back patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = """   if (res->gbm_bo && (transfer_mode == VIRGL_TRANSFER_TO_HOST ||
+                       !has_bit(res->storage_bits, VREND_STORAGE_EGL_IMAGE))) {
+"""
+assert s.count(old) == 1
+s = s.replace(old, "   if (res->gbm_bo) { /* gbos86: tools/pve_virgl_venus.sh: read the BO, not GL */\n")
+open(p, "w").write(s)
+PY
 # CPU-only YUV buffers (the software video encoder's NV12 work buffers: bind has no sampler/render-target/scanout bit) have no
 # GL texture format and Mesa's gbm cannot hold them: vrend failed the resource ("Unknown format is 166"), MediaCodec got nothing and
 # screenrecord wrote an empty file. Keep them in guest memory only: the guest's CPU reads and writes that backing directly, so the
