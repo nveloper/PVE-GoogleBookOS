@@ -321,11 +321,14 @@ gbos_configure_boot_debug() {
   GBOS_DEBUG_DIAGNOSTIC_START=
   GBOS_DRM_DEBUG_STOP=
   # Venus is new: keep logcat on those boots (logs/boot-N/logcat.txt) until it is known to work. VENUS_LOGCAT=0 turns it off.
-  # ... and Venus's own init/error lines (tag MESA-VIRTIO, debug level) in it: debug.mesa.vn.debug is Mesa's VN_DEBUG.
+  # ... and Venus's own init/error lines (tag MESA-VIRTIO, debug level, which a user build drops unless log.tag allows it) in it:
+  # debug.mesa.vn.debug is Mesa's VN_DEBUG.
   GBOS_VENUS_PROPS=
   if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-1}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
-    GBOS_VENUS_PROPS='    setprop debug.mesa.vn.debug init,result'
+    GBOS_VENUS_PROPS='    setprop debug.mesa.vn.debug init,result
+    setprop log.tag.MESA-VIRTIO V
+    setprop log.tag.MESA V'
   fi
   if [ "${DEBUG_LOGS:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
