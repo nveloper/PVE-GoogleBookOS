@@ -49,5 +49,6 @@ echo; echo "== boot progress"
 echo; echo "== busiest tags"
 [ -z "$LC" ] || cat $LC | awk '{print $5, $6}' | sort | uniq -c | sort -rn | head -10
 if [ -n "$PAT" ] && [ -n "$LC" ]; then echo; echo "== $PAT"; grep -hE "$PAT" $LC | msg | head -30; fi
+if [ -f "$B/adb.txt" ]; then echo; echo "== adb.txt"; head -60 "$B/adb.txt"; fi
 echo; echo "== node: QEMU / virgl_render_server (15 min)"
 journalctl -b --since "-15 min" 2>/dev/null | grep -E 'QEMU\[|render_server' | sed -E 's/^.*(QEMU|virgl_render_server)\[[0-9]+\]: //' | sort | uniq -c | sort -rn | head -15
