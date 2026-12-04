@@ -65,6 +65,10 @@ N3 = O3 + '''   /* gbos86: Google's minigbm answers the CrOS gralloc0 buffer-inf
          out_layouts[0].offset = 0;
       }
    }
+   /* gbos86: the host side of these buffers is a linear gbm BO (tools/pve_virgl_venus.sh), whose pitch AMD aligns to 256 bytes;
+    * RADV rejects a smaller explicit rowPitch (the 21x21 pointer: 84 -> INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT). */
+   if (info.num_planes == 1 && info.modifier == DRM_FORMAT_MOD_LINEAR)
+      out_layouts[0].rowPitch = (out_layouts[0].rowPitch + 255) & ~(VkDeviceSize)255;
    mesa_loge("gbos86: gralloc layout fourcc 0x%x modifier 0x%llx planes %u stride0 %u offset0 %u size %llu",
              (unsigned)info.drm_fourcc, (unsigned long long)info.modifier, (unsigned)info.num_planes,
              (unsigned)out_layouts[0].rowPitch, (unsigned)info.offsets[0], (unsigned long long)info.alloc_size);
