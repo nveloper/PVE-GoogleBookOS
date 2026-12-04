@@ -612,6 +612,14 @@ fi
 # Virtual machine: the screen timeout switches the virtual display off and the console only shows QEMU's "Display output is not active."
 # There is no panel to save, so the timeout is set to the maximum at boot_completed, once per /data (a later change in Settings sticks;
 # live /data is empty on every boot). VM_SCREEN_OFF=1 in gbos.cfg keeps Android's own timeout.
+# Virtual machine: adb over TCP 5555 (the VM has no USB cable). At boot_completed: debugging on, adbd on port 5555, restarted; what
+# happened (props, adbd, the listening socket, firewall rules, adbd's log) goes to logs/boot-N/adb.txt. adbd keeps its key check:
+# the first connection from a computer has to be allowed on the VM's screen. VM_ADB=0 in gbos.cfg disables it.
+GBOS_VM_ADB_START=
+if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_ADB:-1}" != 0 ]; then
+  GBOS_VM_ADB_START='    start gbos_vm_adb'
+  log "hook: VM: adb on TCP 5555 at boot_completed, log adb.txt (VM_ADB=0 disables)"
+fi
 GBOS_VM_SCREEN_START=
 if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_SCREEN_OFF:-0}" != 1 ]; then
   GBOS_VM_SCREEN_START='    start gbos_vm_screen'
@@ -1124,6 +1132,7 @@ $GBOS_CAMERA_CAPTURE_START
     start gbos_devname
 $GBOS_VM_NOBT_START
 $GBOS_VM_SCREEN_START
+$GBOS_VM_ADB_START
 $GBOS_VM_BATT_START
 $GBOS_VM_SIZE_START
     start gbos_talkback
@@ -1287,6 +1296,14 @@ service gbos_vminput /system/bin/sh -c "exec /postinstall/gbos/gbos_vminput >> /
     user root
     group root input uhid
     seclabel u:r:shell:s0
+    disabled
+
+# VM: adb over TCP (see GBOS_VM_ADB_START). No shell variables: init expands them ($N is the hook's, filled in now).
+service gbos_vm_adb /system/bin/sh -c "exec > /postinstall/gbos/logs/boot-$N/adb.txt 2>&1; sleep 5; settings put global adb_enabled 1; settings put global development_settings_enabled 1; setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; setprop persist.sys.usb.config adb; setprop sys.usb.config adb; setprop ctl.restart adbd; sleep 4; echo == props; getprop | grep -iE 'adb|usb.config|usb.state|init.svc.adbd'; echo == adbd; ps -A | grep -i adbd; echo == listening 5555 = :15B3; grep -i ':15B3 ' /proc/net/tcp /proc/net/tcp6; echo == firewall; iptables -S 2>&1 | grep -iE '5555|adb' ; echo == adbd log; logcat -d -s adbd:V | tail -40"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
     disabled
 
 # VM: no automatic screen-off (see GBOS_VM_SCREEN_START). Users 0 and 10, as gbos_skip_setup. No shell variables: init expands them.
