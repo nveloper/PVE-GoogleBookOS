@@ -88,6 +88,27 @@ i = s.index(old3); j = s.index("   return flags;\n}", i)
 s = s[:j] + "   flags &= GBM_BO_USE_SCANOUT | GBM_BO_USE_CURSOR | GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR; /* gbos86 */\n" + s[j:]
 open(p, "w").write(s)
 PY
+# Mesa's gbm refuses some LINEAR-only allocations (gralloc's 21x21 BGRA CPU textures: "no gbm for res: step 6"); retry with
+# RENDERING added, and log errno if that fails too.
+python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm retry patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = """   struct gbm_bo *bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0,
+                                     gbm_format, gbm_flags);
+"""
+assert s.count(old) == 1
+s = s.replace(old, old + """   if (!bo) { /* gbos86: tools/pve_virgl_venus.sh */
+      int e = errno;
+      bo = gbm_bo_create(gbm->device, gr->base.width0, gr->base.height0, gbm_format, gbm_flags | GBM_BO_USE_RENDERING);
+      if (!bo)
+         fprintf(stderr, "gbos86-virgl: gbm_bo_create %ux%u fourcc 0x%x flags 0x%x failed: errno %d, then %d with RENDERING\n",
+                 gr->base.width0, gr->base.height0, gbm_format, gbm_flags, e, errno);
+   }
+""")
+if "#include <errno.h>" not in s:
+    s = "#include <errno.h>\n" + s
+open(p, "w").write(s)
+PY
 # Bring-up diagnostics: why a vrend resource did not get a gbm buffer (then it cannot be exported to Venus).
 python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm log patch does not apply"
 import sys, re
