@@ -82,7 +82,7 @@ runenable "no SwiftShader HAL on the stick" 1 1 0 0
 : > $G/patched/vulkan.swiftshader.so; MOUNT_RC=1; runenable "bind fails" 1 1 1 0; unset MOUNT_RC
 
 # RADV: used when it is on the stick and amdgpu is bound; GPU_VULKAN forces either; falls back to SwiftShader when RADV cannot be bound
-radvmount() { grep -q "vulkan.radv.so" "$T/mounts" 2>/dev/null && echo radv || { grep -q "vulkan.swiftshader.so" "$T/mounts" 2>/dev/null && echo swiftshader || echo none; }; }
+radvmount() { for k in radv venus swiftshader; do grep -q "vulkan.$k.so" "$T/mounts" 2>/dev/null && { echo $k; return; }; done; echo none; }
 rv() { # name expected GPU_VULKAN
   n=$((n+1)); runenable_quiet; r=$(radvmount)
   if [ "$r" = "$2" ]; then echo "ok   vulkan: $1 -> $r"; else echo "FAIL vulkan: $1: wanted $2, got $r"; cat "$T/log"; fails=$((fails+1)); fi
@@ -96,6 +96,17 @@ GPU_VULKAN=swiftshader; rv "forced SwiftShader" swiftshader
 GPU_VULKAN=radv; rv "forced RADV" radv; unset GPU_VULKAN
 mk "card0:nouveau" "$NV"; SYSFS=$T/sys; rv "other GPU driver, RADV present" swiftshader
 mk "card0:amdgpu" "$AMD"; SYSFS=$T/sys; FAKE_VK_SHA=deadbeef; rv "unknown vulkan.intel.so" none; unset FAKE_VK_SHA
+# Venus: virtio-gpu with 3D + blob + host_visible (the kernel's "[drm] features:" line) and vulkan.venus.so on the stick.
+mk "card0:none" ""; SYSFS=$T/sys; mkdir -p $T/sys/bus/virtio/drivers/virtio_gpu/virtio0
+printf '#!/bin/sh\necho "[   12.8] [drm] features: +virgl +edid +resource_blob +host_visible"\n' > $T/dmesg3d; chmod +x $T/dmesg3d
+printf '#!/bin/sh\necho "[   12.8] [drm] features: -virgl +edid -resource_blob -host_visible"\n' > $T/dmesg2d; chmod +x $T/dmesg2d
+DMESG=$T/dmesg3d; rv "virtio-gpu 3D, no Venus on the stick" swiftshader
+: > $G/patched/vulkan.venus.so
+rv "virtio-gpu 3D + Venus on the stick" venus
+DMESG=$T/dmesg2d; rv "virtio-gpu 2D + Venus on the stick" swiftshader
+GPU_VULKAN=venus; rv "forced Venus" venus; unset GPU_VULKAN
+DMESG=$T/dmesg3d; GPU_VULKAN=swiftshader; rv "virtio-gpu 3D, forced SwiftShader" swiftshader; unset GPU_VULKAN DMESG
+rm -f $G/patched/vulkan.venus.so; rm -rf $T/sys/bus/virtio
 # vendor build.prop rewrite: in software-GPU mode Google's enable_color_pipeline=true must become false (drm_hwcomposer rejects every amdgpu plane otherwise)
 sed -n '/^DROP=/,/^} > \/tmp\/vendor.build.prop/p' "$HOOK" | sed "s#/new/vendor/build.prop#$T/vendor.build.prop#g; s#/tmp/vendor.build.prop#$T/out.prop#g; s#^} > .*#}#" > "$T/prop.sh"
 bp() { # name GPU_SW expected(enable_color_pipeline in the result)

@@ -320,6 +320,8 @@ gbos_configure_boot_debug() {
   GBOS_LOGCAT_START=
   GBOS_DEBUG_DIAGNOSTIC_START=
   GBOS_DRM_DEBUG_STOP=
+  # Venus is new: keep logcat on those boots (logs/boot-N/logcat.txt) until it is known to work. VENUS_LOGCAT=0 turns it off.
+  [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-1}" = 1 ] && GBOS_LOGCAT_START='    start gbos_logcat'
   if [ "${DEBUG_LOGS:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
     GBOS_DEBUG_DIAGNOSTIC_START='    start gbos_audiodiag
@@ -487,13 +489,23 @@ gbos_gpu_bind() {
   if [ "$(sha256sum "$3" | cut -d' ' -f1)" != "$4" ]; then log "hook: software rendering: $1 NOT replaced (unexpected original, new Google build?)"; return 1; fi
   mount --bind "$G/patched/$2" "$3" && log "hook: software rendering: $1 replaced" || { log "hook: software rendering: $1 bind FAILED"; return 1; }
 }
-# radv or swiftshader: which Vulkan driver to use (GPU_VULKAN=radv|swiftshader forces one; auto = RADV only if the stick has it and amdgpu is bound).
+# virtio-gpu with 3D, blob resources and host-visible memory (PVE: vga virtio-gl + -global virtio-vga-gl.blob=true,venus=true,hostmem=...,
+# memory-backend-memfd share=on; docs/proxmox-ve.md): what Venus needs. The kernel prints the negotiated features once at probe.
+gbos_virtio_3d() {
+  ls -d ${SYSFS:-/sys}/bus/virtio/drivers/virtio_gpu/virtio[0-9]* >/dev/null 2>&1 || return 1
+  ${DMESG:-dmesg} 2>/dev/null | grep '\[drm\] features:' | grep -q '+virgl.*+resource_blob.*+host_visible'
+}
+# radv, venus or swiftshader: which Vulkan driver to use (GPU_VULKAN=radv|venus|swiftshader forces one; auto = RADV when the stick has it and
+# amdgpu is bound, Venus (tools/venus-android/build.sh: Vulkan run by the VM host's GPU) when the stick has it and virtio-gpu has 3D + blob).
 gbos_gpu_vulkan() {
   case "${GPU_VULKAN:-auto}" in
     swiftshader) echo swiftshader; return 0;;
     radv) echo radv; return 0;;
+    venus) echo venus; return 0;;
   esac
-  if [ -f "$G/patched/vulkan.radv.so" ] && gbos_gpu_cards | grep -q ' amdgpu$'; then echo radv; else echo swiftshader; fi
+  if [ -f "$G/patched/vulkan.radv.so" ] && gbos_gpu_cards | grep -q ' amdgpu$'; then echo radv
+  elif [ -f "$G/patched/vulkan.venus.so" ] && gbos_virtio_3d; then echo venus
+  else echo swiftshader; fi
 }
 # (a) gralloc: minigbm gets a backend for DRM driver "amdgpu" (linear dumb buffers); libgbm (camera/codec HALs) likewise.
 # (b) SwiftShader over the Intel Vulkan driver. Without (a) or (b) nothing can draw, so any failure there cancels the prop changes.
@@ -503,7 +515,9 @@ gbos_gpu_enable() {
   gbos_gpu_bind "libgbm (amdgpu backend)" libgbm.amdgpu.so $V/lib64/libgbm.so $GBOS_LIBGBM_SHA
   # RADV (Mesa's AMD Vulkan driver, tools/radv-android/build.sh) when it is on the stick and an amdgpu card is bound; otherwise (or when it
   # cannot be bound) SwiftShader. GPU_VULKAN in gbos.cfg: auto (default), radv, swiftshader.
-  if [ "$(gbos_gpu_vulkan)" = radv ] && gbos_gpu_bind "Vulkan driver (RADV, AMD GPU)" vulkan.radv.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA; then :
+  GBOS_VK=$(gbos_gpu_vulkan)
+  if [ "$GBOS_VK" = radv ] && gbos_gpu_bind "Vulkan driver (RADV, AMD GPU)" vulkan.radv.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA; then :
+  elif [ "$GBOS_VK" = venus ] && gbos_gpu_bind "Vulkan driver (Venus, VM host GPU)" vulkan.venus.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA; then :
   else gbos_gpu_bind "Vulkan driver (SwiftShader, CPU)" vulkan.swiftshader.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA || GPU_SW=0
   fi
 }

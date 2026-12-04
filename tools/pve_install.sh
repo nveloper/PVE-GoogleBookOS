@@ -117,7 +117,7 @@ update() {
   mkdir "$W/src"; tar -xzf "$W/src.tgz" -C "$W/src" --strip-components=1
   local files; files=$(sed -n 's/^FILES="\(.*\)"$/\1/p' "$W/src/usb/install.sh" | head -1)
   [ -n "$files" ] || die "cannot read the file list from usb/install.sh"
-  files="$files gbos_fp gbos86-updater.apk"
+  files="$files gbos_fp gbos86-updater.apk patched/vulkan.venus.so"
 
   say "2/3 Opening the VM disk"
   LOOP=$(losetup --find --show -P "$dev") || die "losetup $dev failed"
@@ -133,6 +133,7 @@ update() {
     case $f in super.img|super.layout) continue;; esac
     [ -f "$W/src/usb/$f" ] || continue
     if [ -f "$MNT/gbos/$f" ] && cmp -s "$W/src/usb/$f" "$MNT/gbos/$f"; then continue; fi
+    mkdir -p "$(dirname "$MNT/gbos/.pre-update/$f")" "$(dirname "$MNT/gbos/$f")"
     [ ! -f "$MNT/gbos/$f" ] || cp "$MNT/gbos/$f" "$MNT/gbos/.pre-update/$f"
     cp "$W/src/usb/$f" "$MNT/gbos/$f.new" && mv -f "$MNT/gbos/$f.new" "$MNT/gbos/$f" || die "copying $f failed"
     echo "  updated $f"; n=$((n + 1))

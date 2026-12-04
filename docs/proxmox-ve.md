@@ -223,7 +223,13 @@ vga: virtio
   `log.tag.drmhwc=WARN`이 정보 줄을 숨기므로 첫 부팅은 `gbos.cfg`에 `DRMHWC_VERBOSE=1`을 넣으세요.
 - `vga: std`(bochs)나 `qxl`은 쓰지 마세요. minigbm에 해당 백엔드가 없습니다.
 - CPU 렌더링이라 느립니다. `gbos.cfg`에 `RESOLUTION=1280x720`처럼 작은 해상도를 넣고, 코어를 넉넉히 주세요 (6 이상).
-- virgl(`virtio-gl`)이나 venus 같은 3D 가속은 이 이미지의 Vulkan, gralloc 구성과 맞지 않아서 쓸 수 없습니다.
+- **Venus (실험, 호스트 GPU로 Vulkan 실행)**: `usb/patched/vulkan.venus.so`(`tools/venus-android/build.sh`, Mesa Venus, Docker 없이 NDK로 빌드).
+  게스트 커널이 `[drm] features: +virgl ... +resource_blob +host_visible`을 보고하면 `hook.sh`가 SwiftShader 대신 Venus를 붙입니다.
+  Venus 부팅에서는 logcat을 `logs/boot-N/logcat.txt`에 남깁니다(`VENUS_LOGCAT=0`이면 안 남김). `GPU_VULKAN=swiftshader`로 끌 수 있습니다.
+  - 노드: PVE 9의 QEMU 11과 libvirglrenderer1 1.1(Venus 포함)에서 아래처럼 켭니다(VA102E에서 3D 기능 협상까지 확인).
+    `qm set VMID --vga virtio-gl --args "<기존 args> -global virtio-vga-gl.blob=true -global virtio-vga-gl.venus=true -global virtio-vga-gl.hostmem=4G -object memory-backend-memfd,id=gbmem,size=<memory>M,share=on -machine memory-backend=gbmem"`
+  - Venus 없이 3D만 켜면(SwiftShader + virgl 버퍼) 화면이 까맣습니다. 되돌리기: `qm set VMID --vga virtio`.
+  - Venus로 실제 화면이 나오는지는 아직 확인하지 않았습니다(gralloc이 만드는 virgl 버퍼를 Venus가 가져올 수 있어야 함).
 
 ## 4. 설치와 디스크 (가장 주의할 부분)
 
