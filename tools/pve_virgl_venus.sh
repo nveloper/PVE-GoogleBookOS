@@ -113,6 +113,39 @@ if "#include <errno.h>" not in s:
     s = "#include <errno.h>\n" + s
 open(p, "w").write(s)
 PY
+# CPU-only YUV buffers (the software video encoder's NV12 work buffers: bind has no sampler/render-target/scanout bit) have no
+# GL texture format and Mesa's gbm cannot hold them: vrend failed the resource ("Unknown format is 166"), MediaCodec got nothing and
+# screenrecord wrote an empty file. Keep them in guest memory only: the guest's CPU reads and writes that backing directly, so the
+# host has nothing to store and their transfers are no-ops.
+python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: YUV patch does not apply"
+import sys
+p = sys.argv[1]; s = open(p).read()
+old = """   if (!image_oes) {
+      vrend_resource_d3d_init(gr, format);
+      vrend_resource_gbm_init(gr, format);
+      if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
+         return 0;
+"""
+assert s.count(old) == 1
+s = s.replace(old, old + """
+      /* gbos86: tools/pve_virgl_venus.sh */
+      if (!gr->gbm_bo && pr->target == PIPE_TEXTURE_2D &&
+          (format == VIRGL_FORMAT_NV12 || format == VIRGL_FORMAT_NV21 ||
+           format == VIRGL_FORMAT_YV12 || format == VIRGL_FORMAT_P010) &&
+          !(pr->bind & (VIRGL_BIND_SAMPLER_VIEW | VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SCANOUT))) {
+         gr->storage_bits = VREND_STORAGE_GUEST_MEMORY;
+         return 0;
+      }
+""")
+old2 = """   if ((is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) ||
+       has_bit(res->storage_bits, VREND_STORAGE_HOST_SYSTEM_MEMORY)) && res->iov) {
+"""
+assert s.count(old2) == 2, s.count(old2)
+s = s.replace(old2, """   if (is_only_bit(res->storage_bits, VREND_STORAGE_GUEST_MEMORY) && res->base.target != PIPE_BUFFER)
+      return 0; /* gbos86: CPU-only YUV texture kept in guest memory */
+""" + old2)
+open(p, "w").write(s)
+PY
 # Bring-up diagnostics: why a vrend resource did not get a gbm buffer (then it cannot be exported to Venus).
 python3 - "$W/src/src/vrend_renderer.c" <<'PY' || die "virglrenderer source changed: gbm log patch does not apply"
 import sys, re
