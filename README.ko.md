@@ -2,10 +2,10 @@
 
 [English](README.md) | **한국어**
 
-Google의 **Googlebook OS**(Android 데스크톱, `lapis` 빌드)를 **Proxmox VE 가상머신**에서 돌리기 위한 프로젝트입니다.
-일반 x86 노트북용 gbOS86에서 출발했으며, 노트북 부팅 코드도 그대로 들어 있습니다.
+Google의 **Googlebook OS**(Android 데스크톱, `lapis` 빌드)를 **Proxmox VE 가상머신**에서 돌리기 위한 프로젝트.
+일반 x86 노트북용 gbOS86에서 출발했으며, 노트북 부팅 코드도 그대로 포함합니다.
 
-Google과 무관한 독립 프로젝트입니다. OS 이미지는 저장소에 없고, 빌드할 때 Google의 공개 복구 이미지를 내려받습니다.
+Google과 무관한 독립 프로젝트입니다. OS 이미지는 저장소에 없고, 빌드할 때 Google의 공개 복구 이미지를 내려받아야합니다.
 `usb/patched/`와 `usb/libkm_compat.so`는 Google 라이브러리를 수정한 파일이며 Google의 조건이 적용됩니다.
 
 ## 현재 상태 (2026-12-03, 커널 #68, 모듈 r7)
