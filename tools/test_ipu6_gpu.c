@@ -110,25 +110,31 @@ int main(void)
 		return 2;
 	close(fd);
 
-	const struct { const char *name; int rgbir, scene, lsc, rotate; double gain, sigma; } cases[] = {
-		{ "front grey wall, 4x", 1, 0, 0, 0, 4.0, 10 },
-		{ "front patches + lens shading", 1, 1, 1, 0, 2.0, 6 },
-		{ "front stripes (fringe guard)", 1, 2, 0, 0, 2.0, 4 },
-		{ "front NIR dark green", 1, 3, 1, 0, 2.0, 8 },
-		{ "front highlights, 20x (edges)", 1, 4, 1, 0, 20.0, 30 },
-		{ "front 40x, rotated", 1, 0, 0, 1, 40.0, 40 },
-		{ "rear patches (Bayer)", 0, 1, 0, 1, 2.0, 6 },
-		{ "rear stripes + lens shading", 0, 2, 1, 0, 9.0, 12 },
+	const struct { const char *name; int rgbir, scene, lsc, rotate; double gain, sigma; unsigned int w, h, code; } cases[] = {
+		/* w, h, code: 0 = 1296x972 GRBG */
+		{ "front grey wall, 4x", 1, 0, 0, 0, 4.0, 10, 0, 0, 0 },
+		{ "front patches + lens shading", 1, 1, 1, 0, 2.0, 6, 0, 0, 0 },
+		{ "front stripes (fringe guard)", 1, 2, 0, 0, 2.0, 4, 0, 0, 0 },
+		{ "front NIR dark green", 1, 3, 1, 0, 2.0, 8, 0, 0, 0 },
+		{ "front highlights, 20x (edges)", 1, 4, 1, 0, 20.0, 30, 0, 0, 0 },
+		{ "front 40x, rotated", 1, 0, 0, 1, 40.0, 40, 0, 0, 0 },
+		{ "rear patches (Bayer)", 0, 1, 0, 1, 2.0, 6, 0, 0, 0 },
+		{ "rear stripes + lens shading", 0, 2, 1, 0, 9.0, 12, 0, 0, 0 },
+		{ "Surface Pro 5 front (BGGR)", 0, 1, 0, 0, 2.0, 6, 1296, 972, MEDIA_BUS_FMT_SBGGR10_1X10 },
+		{ "Surface Pro 5 rear (BGGR, flipped)", 0, 2, 0, 0, 9.0, 12, 1632, 1224, MEDIA_BUS_FMT_SGRBG10_1X10 },
+		{ "Surface Pro 5 rear (BGGR, half turn)", 0, 1, 0, 1, 2.0, 6, 1632, 1224, MEDIA_BUS_FMT_SBGGR10_1X10 },
 	};
-	const unsigned int w = 1296, h = 972;
-	uint16_t *f = malloc((size_t)w * h * sizeof(*f));
+	unsigned int w = 1296, h = 972;
+	uint16_t *f = malloc((size_t)1632 * 1224 * sizeof(*f));
 	if (!f || load_test_locus())
 		return 2;
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		w = cases[i].w ? cases[i].w : 1296;
+		h = cases[i].h ? cases[i].h : 972;
 		if (cases[i].rgbir)
 			set_rgbir_pattern();
 		else
-			set_bayer_pattern(MEDIA_BUS_FMT_SGRBG10_1X10);
+			set_bayer_pattern(cases[i].code ? cases[i].code : MEDIA_BUS_FMT_SGRBG10_1X10);
 		if (cases[i].lsc) {
 			if (write_lsc_table(lsc_path, 3.0) || load_lsc_table(lsc_path) != 2)
 				return 2;
@@ -146,6 +152,8 @@ int main(void)
 		failed |= compare(cases[i].name, cpu_out, gpu_out);
 	}
 	/* Negative control: the comparison catches a real difference (GPU without the fringe guard). */
+	w = 1296;
+	h = 972;
 	set_rgbir_pattern();
 	lsc_count = 0;
 	output_rotate180 = 0;

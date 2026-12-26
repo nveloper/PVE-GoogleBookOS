@@ -10,7 +10,7 @@ Copied to the stick as `gbos/surface/` (and by the installer to the internal dis
 | `iptsd-surface-pro-5.conf` | size and orientation of the Surface Pro 5 touchscreen |
 | `iptsd.conf` | Surface Laptop 7: touchpad calibration for the alex-lentz iptsd fork + LiftGraceMs patch |
 | `Vendor_045e_Product_0c9f.idc` | Android Input Device Configuration for the virtual multitouch uinput touchpad device |
-| `surface-camera.sh` | Surface Laptop 7 only: started by the `gbos_camera` service in `hook.sh`; loads v4l2loopback, sets up fake UVC sysfs node, and starts `surface-webcam` |
+| `surface-camera.sh` | started by the `gbos_camera` service in `hook.sh`. Surface Laptop 7: loads v4l2loopback, sets up fake UVC sysfs node, and starts `surface-webcam`. Surface Pro 5 and Latitude 7320: runs `installer/bin/ipu6-camera-bridge.sh` when `CAMERA_BRIDGE=1` |
 | `fake_uvc_desc.bin` | UVC binary descriptors presented to Android USB camera HAL |
 | `sleep-guard.sh` | started by the `gbos_sleep_guard` service in `hook.sh`; monitors lid state, prevents s2idle freezes, and manages power profiles. Made for the Surface Laptop 7; every Surface except the Surface Pro 5 runs it (`SLEEP_GUARD` in `gbos.cfg` changes that) |
 | `iptsd`, `iptsd-check-device` | static binaries, **not committed**: built by `tools/build_surface_tools.sh`, which `build.sh` runs when they are missing (alex-lentz/iptsd, a fork of linux-surface/iptsd with Surface Laptop 7 support, plus `tools/iptsd/0004-...patch`) |

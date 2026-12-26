@@ -167,21 +167,45 @@ static int set_bayer_pattern(__u32 code)
 }
 
 /*
- * The Latitude 7320's two IPU6 sensors. Each runs its own bridge process (front on
- * /dev/video64, rear on /dev/video65). entity is the media-graph name prefix the kernel
- * driver registers; cal_prefix names the stick's calibration files (<prefix>_ccm.txt,
- * <prefix>_lsc.txt), extracted from that module's Windows tuning file.
+ * The sensors this bridge knows: the Latitude 7320's two (IPU6) and the Surface Pro 5's two (IPU3).
+ * Each runs its own bridge process (front on /dev/video64, rear on /dev/video65). entity is the
+ * media-graph name prefix the kernel driver registers; cal_prefix names the stick's calibration
+ * files (<prefix>_ccm.txt, <prefix>_lsc.txt), extracted from that module's Windows tuning file.
  */
 struct sensor_profile {
 	const char *entity, *label, *cal_prefix;
 	int rgbir;	/* 1: the measured RGB-IR 4x4 map; 0: plain Bayer from the bus code */
+	/* The rest is 0 where the driver's own values are used as they are. */
+	unsigned int width, height;	/* sensor mode to select */
+	unsigned int frame_lines;	/* lines per frame (height + VBLANK) for 30 frames per second */
+	int again_unity;		/* ANALOGUE_GAIN code of 1x, where that is not the minimum */
+	const struct af_range *af;	/* lens range to scan; NULL: af_range_dw9714 */
 };
+
+/*
+ * Lens positions (DAC codes) to scan; see the autofocus section. DW9719 (Surface Pro 5 rear): where that
+ * module focuses is not known, so the whole range is scanned. The "af:" lines in the log show the
+ * sharpness at each step, from which a narrower and faster range can be set.
+ */
+struct af_range {
+	int start, coarse_min, coarse_max, coarse_step, fine_step;
+};
+static const struct af_range af_range_dw9719 = { 384, 0, 1023, 64, 16 };
 
 static const struct sensor_profile sensor_profiles[] = {
 	/* Front: an RGB-IR OV5678 (module 0BF501T3) bound by the ov5675 driver. */
-	{ "ov5675", "front OV5678 (ov5675 driver)", "ov5678", 1 },
+	{ .entity = "ov5675", .label = "front OV5678 (ov5675 driver)", .cal_prefix = "ov5678", .rgbir = 1 },
 	/* Rear: OV8856 (module 0BA801T3), GRBG10 Bayer at 3280x2464 (HANDOFF 2026-11-17). */
-	{ "ov8856", "rear OV8856", "ov8856", 0 },
+	{ .entity = "ov8856", .label = "rear OV8856", .cal_prefix = "ov8856" },
+	/*
+	 * Surface Pro 5 front: OV5693, 2592x1944 binned 2x2. 167.68 MHz / 2688 clocks per line / 30 = 2079
+	 * lines. Its gain register counts sixteenths, so code 16 is 1x (the control starts at 1).
+	 */
+	{ .entity = "ov5693", .label = "front OV5693", .cal_prefix = "ov5693", .width = 1296, .height = 972,
+	  .frame_lines = 2079, .again_unity = 16 },
+	/* Surface Pro 5 rear: OV8865, 3264x2448 binned 2x2; 1248 lines is that mode's own 30 frames per second. */
+	{ .entity = "ov8865", .label = "rear OV8865", .cal_prefix = "ov8865", .width = 1632, .height = 1224,
+	  .frame_lines = 1248, .af = &af_range_dw9719 },
 };
 
 static const struct sensor_profile *find_sensor_profile(const char *entity)
@@ -1028,6 +1052,7 @@ static void soft_clip_rgb(int c[3])
  * rotation control, so this is a launcher setting (CAMERA_REAR_ROTATION in gbos.cfg).
  */
 static int output_rotate180;
+static int input_flip;	/* --rotate flip|mirror (IPU3): unpack the rows bottom first */
 
 /* Output luma (full resolution, unrotated). */
 static int16_t plane_y[OUT_HEIGHT][OUT_WIDTH];
@@ -1570,6 +1595,7 @@ static int convert_bayer_yuyv(const uint16_t *raw, unsigned int width,
 struct ae_control {
 	__u32 id;
 	int min, max, saved, value, present, def;
+	int step;	/* > 1: the driver takes only min + n * step */
 };
 
 struct ae_state {
@@ -1659,6 +1685,21 @@ static void ae_plan(struct ae_state *ae, double total)
 	ae->exposure.value = ae_clamp(exposure, ae->exposure.min, ae->long_max);
 	rest = total / ae->exposure.value;
 	ae->again.value = ae_clamp(rest * ae->again.min, ae->again.min, again_max);
+	if (ae->again.step > 1) {
+		/*
+		 * Coarse gain (OV8865: whole multiples of 1x). Take the next step up and make up for it
+		 * with a shorter exposure; with the driver's rounding instead, the picture would jump
+		 * between two steps, never settling.
+		 */
+		int steps = (ae->again.value - ae->again.min + ae->again.step - 1) / ae->again.step;
+		if (ae->again.min + steps * ae->again.step > again_max)
+			steps = (again_max - ae->again.min) / ae->again.step;
+		ae->again.value = ae->again.min + steps * ae->again.step;
+		exposure = total * ae->again.min / ae->again.value;
+		if (exposure < ae->exposure.value)
+			ae->exposure.value = ae_clamp(exposure, ae->exposure.min, ae->exposure.value);
+		rest = total / ae->exposure.value;
+	}
 	rest = rest * ae->again.min / ae->again.value;
 	if (ae->dgain.present)
 		ae->dgain.value = ae_clamp(rest * ae->dgain.min, ae->dgain.min, ae->dgain.max);
@@ -1688,8 +1729,9 @@ static int ae_update(struct ae_state *ae, double mean_green)
 
 /*
  * A control's AE range. The minimum is the unity step (ae_total divides by it), so it must
- * be positive. Exception: a digital gain whose range starts at 0 (OV8856: 0..4095, default
- * 1024 = 1x) uses its default as unity, so AE only raises it, never darkens with it.
+ * be positive. Exception: a digital gain whose range starts below its default (OV8856: 0..4095,
+ * OV5693: 1..4095, default 1024 = 1x) uses the default as unity, so AE only raises it, never
+ * darkens with it.
  */
 static int ae_control_from_query(struct ae_control *c, const struct v4l2_queryctrl *q, int value)
 {
@@ -1698,13 +1740,14 @@ static int ae_control_from_query(struct ae_control *c, const struct v4l2_queryct
 	c->id = q->id;
 	if (q->flags & (V4L2_CTRL_FLAG_DISABLED | V4L2_CTRL_FLAG_READ_ONLY))
 		return -1;
-	if (min <= 0 && q->id == V4L2_CID_DIGITAL_GAIN && q->default_value > 0)
+	if (q->id == V4L2_CID_DIGITAL_GAIN && q->default_value > 0 && q->default_value > min)
 		min = q->default_value;
 	if (min <= 0 || q->maximum < min)
 		return -1;
 	c->min = min;
 	c->max = q->maximum;
 	c->def = q->default_value;
+	c->step = q->step;
 	c->saved = value;
 	c->value = value < min ? min : value > c->max ? c->max : value;
 	c->present = 1;
@@ -1784,7 +1827,19 @@ fixed:
 	ae->base_max = ae->long_max = ae->exposure.max;
 }
 
-static void ae_init(struct ae_state *ae, int fd, int height)
+/* The profile's corrections to what the driver's control ranges say. */
+static void ae_use_profile(struct ae_state *ae, const struct sensor_profile *p, int height)
+{
+	if (p->again_unity > ae->again.min && p->again_unity <= ae->again.max) {
+		ae->again.min = p->again_unity;
+		if (ae->again.value < ae->again.min)
+			ae->again.value = ae->again.min;
+	}
+	if (ae->vblank.present && (int)p->frame_lines > height)
+		ae->vblank.def = (int)p->frame_lines - height;
+}
+
+static void ae_init(struct ae_state *ae, int fd, int height, const struct sensor_profile *profile)
 {
 	memset(ae, 0, sizeof(*ae));
 	ae->fd = fd;
@@ -1795,6 +1850,7 @@ static void ae_init(struct ae_state *ae, int fd, int height)
 	}
 	(void)ae_query(fd, &ae->dgain, V4L2_CID_DIGITAL_GAIN);
 	(void)ae_query(fd, &ae->vblank, V4L2_CID_VBLANK);
+	ae_use_profile(ae, profile, height);
 	ae_frame_limits(ae, height);
 	ae->enabled = 1;
 	printf("ae: exposure %d..%d (now %d) again %d..%d (now %d, cap %d) dgain %s %d..%d (now %d)\n",
@@ -1993,6 +2049,8 @@ static int bridge_poll(struct pollfd *fds, nfds_t n, int timeout)
 #define bridge_poll poll
 #endif
 
+#include "ipu3-input.c"
+
 /*
  * Idle stop/restart watchdog. Boot-13 (2026-11-19): after the first idle stop both bridges went
  * silent and never streamed again, so no app could open a camera. Each step is now logged, and
@@ -2042,19 +2100,40 @@ static void idle_watchdog(const char *step, unsigned int seconds)
 	alarm(seconds);
 }
 
-/* The IPU6 capture node's buffers; started and stopped as a unit. */
+/* The capture node's buffers; started and stopped as a unit. */
 struct capture {
 	int fd;
+	int mplane;	/* 1: multi-planar queue with one plane (IPU3) */
 	unsigned int count;
 	size_t min_size;
 	int streaming;
 	struct bridge_buffer buffers[3];
 };
 
+static enum v4l2_buf_type capture_type(const struct capture *c)
+{
+	return c->mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
+}
+
+/* A v4l2_buffer for this queue. plane must live as long as b is used. */
+static void capture_buffer(const struct capture *c, struct v4l2_buffer *b, struct v4l2_plane *plane,
+			   unsigned int index)
+{
+	memset(b, 0, sizeof(*b));
+	memset(plane, 0, sizeof(*plane));
+	b->type = capture_type(c);
+	b->memory = V4L2_MEMORY_MMAP;
+	b->index = index;
+	if (c->mplane) {
+		b->m.planes = plane;
+		b->length = 1;
+	}
+}
+
 static void capture_release(struct capture *c)
 {
 	struct v4l2_requestbuffers request = {
-		.count = 0, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP
+		.count = 0, .type = capture_type(c), .memory = V4L2_MEMORY_MMAP
 	};
 
 	for (unsigned int i = 0; i < c->count; i++)
@@ -2069,7 +2148,7 @@ static void capture_release(struct capture *c)
 
 static void capture_stop(struct capture *c)
 {
-	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	enum v4l2_buf_type type = capture_type(c);
 
 	if (c->streaming && bridge_ioctl(c->fd, VIDIOC_STREAMOFF, &type))
 		perror("VIDIOC_STREAMOFF");
@@ -2085,7 +2164,7 @@ static void capture_stop(struct capture *c)
  */
 static int capture_pause(struct capture *c)
 {
-	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	enum v4l2_buf_type type = capture_type(c);
 
 	if (!c->streaming)
 		return 0;
@@ -2101,9 +2180,9 @@ static int capture_pause(struct capture *c)
 static int capture_start(struct capture *c)
 {
 	struct v4l2_requestbuffers request = {
-		.count = 3, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP
+		.count = 3, .type = capture_type(c), .memory = V4L2_MEMORY_MMAP
 	};
-	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	enum v4l2_buf_type type = capture_type(c);
 
 	if (bridge_ioctl(c->fd, VIDIOC_REQBUFS, &request)) {
 		perror("VIDIOC_REQBUFS");
@@ -2115,13 +2194,17 @@ static int capture_start(struct capture *c)
 		goto fail;
 	}
 	for (unsigned int i = 0; i < c->count; i++) {
-		struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
-		if (bridge_ioctl(c->fd, VIDIOC_QUERYBUF, &b) || b.length < c->min_size ||
-		    b.length > MAX_FRAME_BYTES)
+		struct v4l2_buffer b;
+		struct v4l2_plane plane;
+		capture_buffer(c, &b, &plane, i);
+		if (bridge_ioctl(c->fd, VIDIOC_QUERYBUF, &b))
 			goto fail;
-		c->buffers[i].length = b.length;
-		c->buffers[i].data = mmap(NULL, b.length, PROT_READ | PROT_WRITE,
-					  MAP_SHARED, c->fd, b.m.offset);
+		size_t length = c->mplane ? plane.length : b.length;
+		if (length < c->min_size || length > MAX_FRAME_BYTES)
+			goto fail;
+		c->buffers[i].length = length;
+		c->buffers[i].data = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, c->fd,
+					  c->mplane ? plane.m.mem_offset : b.m.offset);
 		if (c->buffers[i].data == MAP_FAILED) {
 			c->buffers[i].data = NULL;
 			goto fail;
@@ -2146,14 +2229,16 @@ fail:
  */
 static int capture_resume(struct capture *c)
 {
-	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	enum v4l2_buf_type type = capture_type(c);
 	unsigned int i;
 
 	if (c->streaming)
 		return 0;
 	if (c->count) {
 		for (i = 0; i < c->count; i++) {
-			struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP, .index = i };
+			struct v4l2_buffer b;
+			struct v4l2_plane plane;
+			capture_buffer(c, &b, &plane, i);
 			if (bridge_ioctl(c->fd, VIDIOC_QBUF, &b)) {
 				perror("idle restart: VIDIOC_QBUF");
 				break;
@@ -2509,6 +2594,18 @@ static int frame_health_bad(struct frame_health *h, double now, const char *what
 #define AF_COARSE_STEP 20
 #define AF_FINE_STEP 5
 #define AF_SETTLE 2	/* frames after a move before measuring (lens and exposure lag) */
+static const struct af_range af_range_dw9714 = {
+	AF_START, AF_COARSE_MIN, AF_COARSE_MAX, AF_COARSE_STEP, AF_FINE_STEP
+};
+static const struct af_range *af_range = &af_range_dw9714;	/* the profile's, set by capture_to_loopback */
+static char af_curve[512];	/* the last scan as "position:sharpness ..." for the log */
+
+static void af_curve_add(int pos, double score)
+{
+	size_t n = strlen(af_curve);
+
+	snprintf(af_curve + n, sizeof(af_curve) - n, " %d:%.3g", pos, score);
+}
 
 struct af_state {
 	int fd, present, min, max, value;
@@ -2560,7 +2657,7 @@ static void af_init(struct af_state *af, const char *lens_path)
 	af->present = 1;
 	af->min = q.minimum;
 	af->max = q.maximum;
-	if (af_move(af, AF_START) == 0)
+	if (af_move(af, af_range->start) == 0)
 		printf("af: lens %s range %d..%d, start %d\n", lens_path, af->min, af->max, af->value);
 }
 
@@ -2569,12 +2666,13 @@ static void af_start(struct af_state *af)
 	if (!af->present)
 		return;
 	af->phase = 1;
-	af->step = AF_COARSE_STEP;
-	af->hi = AF_COARSE_MAX;
+	af->step = af_range->coarse_step;
+	af->hi = af_range->coarse_max;
 	af->best_score = -1;
 	af->best_pos = af->value;
 	af->settle = AF_SETTLE;
-	af_move(af, AF_COARSE_MIN);
+	af_curve[0] = 0;
+	af_move(af, af_range->coarse_min);
 	af->pos = af->value;
 }
 
@@ -2611,11 +2709,12 @@ static int af_frame(struct af_state *af, const uint16_t *raw, unsigned int width
 		return 1;
 	}
 	double score = af_sharpness(raw, width, height, stride);
+	af_curve_add(af->pos, score);
 	if (score > af->best_score) {
 		af->best_score = score;
 		af->best_pos = af->pos;
 	}
-	if (af->pos + af->step <= af->hi) {
+	if (af->pos + af->step <= af->hi && af->pos + af->step <= af->max) {
 		af_move(af, af->pos + af->step);
 		af->pos = af->value;
 		af->settle = AF_SETTLE;
@@ -2624,18 +2723,18 @@ static int af_frame(struct af_state *af, const uint16_t *raw, unsigned int width
 	if (af->phase == 1) {
 		af->coarse_best = af->best_pos;
 		af->phase = 2;
-		af->step = AF_FINE_STEP;
-		af->hi = af->coarse_best + AF_COARSE_STEP - AF_FINE_STEP;
+		af->step = af_range->fine_step;
+		af->hi = af->coarse_best + af_range->coarse_step - af_range->fine_step;
 		af->best_score = -1;
-		af_move(af, af->coarse_best - AF_COARSE_STEP + AF_FINE_STEP);
+		af_move(af, af->coarse_best - af_range->coarse_step + af_range->fine_step);
 		af->pos = af->value;
 		af->settle = AF_SETTLE;
 		return af->present;
 	}
 	af->phase = 0;
 	af_move(af, af->best_pos);
-	printf("af: focus at %d (coarse %d, sharpness %.4g)\n", af->value, af->coarse_best,
-	       af->best_score);
+	printf("af: focus at %d (coarse %d, sharpness %.4g); scan%s\n", af->value, af->coarse_best,
+	       af->best_score, af_curve);
 	fflush(stdout);
 	return 0;
 }
@@ -2651,6 +2750,32 @@ static int find_lens(const struct graph *g, const struct media_v2_topology *t, _
 			return device_path(g, t, l->sink_id, path, size);
 	}
 	return -1;
+}
+
+/*
+ * Swap the frame just taken from the queue for the newest one waiting there. When the conversion is slower than
+ * the sensor, the queue fills with frames taken several exposure settings ago, and an auto-exposure that works
+ * from those never settles: the picture goes from too bright to too dark and back.
+ */
+static void capture_newest(const struct capture *cap, struct v4l2_buffer *b, struct v4l2_plane *plane)
+{
+	struct v4l2_buffer next;
+	struct v4l2_plane next_plane;
+
+	for (;;) {
+		capture_buffer(cap, &next, &next_plane, 0);
+		if (bridge_ioctl(cap->fd, VIDIOC_DQBUF, &next) || next.index >= cap->count)
+			return;		/* nothing newer (EAGAIN); a real error shows at the next frame */
+		if (next.flags & V4L2_BUF_FLAG_ERROR) {
+			bridge_ioctl(cap->fd, VIDIOC_QBUF, &next);
+			continue;
+		}
+		bridge_ioctl(cap->fd, VIDIOC_QBUF, b);
+		*b = next;
+		*plane = next_plane;
+		if (cap->mplane)
+			b->m.planes = plane;
+	}
 }
 
 /*
@@ -2856,16 +2981,19 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 	char sensor_path[128], csi_path[128], capture_path[128];
 	int mfd = -1, sfd = -1, cfd = -1, vfd = -1;
 	struct out_sink sink = { .fd = -1, .client = -1, .memfd = -1 };
-	int linked = 0, result = 1, have_lens = 0;
+	int linked = 0, result = 1, have_lens = 0, ipu3 = 0;
+	struct raw_frame frame = { 0 };
+	uint16_t *unpacked = NULL;	/* IPU3: the frame as 16-bit samples */
 	struct capture cap = { .fd = -1 };
 	struct bridge_buffer *buffers = cap.buffers;
 	struct v4l2_subdev_format sensor = { 0 }, saved_sink = { 0 }, set;
 	struct v4l2_format video = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
 	struct v4l2_format saved_video = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
 	unsigned int frame_count = 0, session_frames = 0;
+	double session_start = 0;
 	int last_readers = -2;
+	int af_wanted = 0;	/* start the focus scan once the exposure has settled */
 	unsigned char *output = NULL;
-	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	struct idle_state idle;
 	double woke_at = -1;	/* consumer appeared while stopped; cleared at the first good frame */
 
@@ -2873,16 +3001,18 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 
 	mfd = open(media_dev, O_RDWR | O_CLOEXEC);
 	if (mfd < 0 || ioctl(mfd, MEDIA_IOC_DEVICE_INFO, &info) ||
-	    strncmp(info.driver, "intel-ipu6", sizeof(info.driver)) ||
+	    (strncmp(info.driver, "intel-ipu6", sizeof(info.driver)) &&
+	     !(ipu3 = !strncmp(info.driver, IPU3_DRIVER, sizeof(info.driver)))) ||
 	    read_graph(mfd, &graph, &topology) ||
-	    find_path(&graph, &topology, profile->entity, &path) ||
+	    (ipu3 ? ipu3_find_path(&graph, &topology, profile->entity, &path) :
+		    find_path(&graph, &topology, profile->entity, &path)) ||
 	    device_path(&graph, &topology, path.sensor->id, sensor_path, sizeof(sensor_path)) ||
 	    device_path(&graph, &topology, path.csi->id, csi_path, sizeof(csi_path)) ||
 	    device_path(&graph, &topology, path.video->id, capture_path, sizeof(capture_path))) {
-		fprintf(stderr, "cannot discover a unique %s IPU6 capture path\n", profile->label);
+		fprintf(stderr, "cannot discover a unique %s capture path\n", profile->label);
 		goto done;
 	}
-	printf("IPU6 path (%s): %s -> %s -> %s; output=%s\n", profile->label,
+	printf("%s path (%s): %s -> %s -> %s; output=%s\n", ipu3 ? "IPU3" : "IPU6", profile->label,
 	       sensor_path, csi_path, capture_path, out_dev);
 	sfd = open(sensor_path, O_RDWR | O_CLOEXEC);
 	cfd = open(csi_path, O_RDWR | O_CLOEXEC);
@@ -2891,8 +3021,25 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 		perror("open camera nodes");
 		goto done;
 	}
+	if (input_flip && !ipu3) {
+		fprintf(stderr, "--rotate flip and mirror are for the IPU3 only\n");
+		goto done;
+	}
 	if (sink_open(&sink, out_dev))
 		goto done;
+	if (ipu3) {
+		if (ipu3_configure(mfd, sfd, cfd, vfd, &path, profile, &sensor, &frame) ||
+		    select_cfa(profile, input_flip && !(frame.height & 1) ? ipu3_flipped_code(sensor.format.code) :
+			       sensor.format.code))
+			goto done;
+		frame.flip = input_flip;
+		unpacked = malloc((size_t)frame.stride * frame.height);
+		if (!unpacked)
+			goto done;
+		cap.mplane = 1;
+		cap.min_size = frame.captured_bytes;
+		goto formats_set;
+	}
 	if (subformat(sfd, path.sensor_pad->index, &sensor, VIDIOC_SUBDEV_G_FMT) ||
 	    subformat(cfd, path.csi_sink->index, &saved_sink, VIDIOC_SUBDEV_G_FMT) ||
 	    ioctl(vfd, VIDIOC_G_FMT, &saved_video)) {
@@ -2932,8 +3079,13 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 	       video.fmt.pix.bytesperline, video.fmt.pix.sizeimage);
 	if (video.fmt.pix.sizeimage > MAX_FRAME_BYTES)
 		goto done;
-	cap.fd = vfd;
+	frame = (struct raw_frame){
+		.width = video.fmt.pix.width, .height = video.fmt.pix.height, .stride = video.fmt.pix.bytesperline,
+		.captured_bytes = (size_t)video.fmt.pix.bytesperline * video.fmt.pix.height
+	};
 	cap.min_size = video.fmt.pix.sizeimage;
+formats_set:
+	cap.fd = vfd;
 	if (capture_start(&cap))
 		goto done;
 	output = malloc(OUT_FRAME_BYTES);
@@ -2949,15 +3101,17 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 		perror("prime V4L2 loopback");
 		goto done;
 	}
-	ae_init(&ae, sfd, (int)sensor.format.height);
+	ae_init(&ae, sfd, (int)sensor.format.height, profile);
+	if (profile->af)
+		af_range = profile->af;
 	have_lens = !find_lens(&graph, &topology, path.sensor->id, lens_path, sizeof(lens_path));
 	af_init(&af, have_lens ? lens_path : NULL);
 	signal(SIGINT, stop_bridge);
 	signal(SIGTERM, stop_bridge);
 	int usage_events = sink.channel || loopback_subscribe_usage(sink.fd);
-	printf("bridge active: %ux%u %s to %ux%u YUYV%s%s%s%s; ", video.fmt.pix.width, video.fmt.pix.height,
+	printf("bridge active: %ux%u %s to %ux%u YUYV%s%s%s%s%s; ", frame.width, frame.height,
 	       profile->rgbir ? "RGB-IR" : "Bayer", OUT_WIDTH, OUT_HEIGHT,
-	       output_rotate180 ? ", rotated 180" : "",
+	       input_flip ? ", flipped" : "", output_rotate180 ? ", rotated 180" : "",
 	       sink.channel ? " via the frame channel @" IPU6_CHANNEL_PREFIX : "",
 	       sink.channel ? sink.name : "", sink.channel ? " (libcamera)" : "");
 	if (idle_stop_s > 0)
@@ -3031,7 +3185,9 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 			}
 			continue;
 		}
-		struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP };
+		struct v4l2_buffer b;
+		struct v4l2_plane plane;
+		capture_buffer(&cap, &b, &plane, 0);
 		if (ioctl(vfd, VIDIOC_DQBUF, &b)) {
 			if (errno == EAGAIN || errno == EINTR) continue;
 			perror("dequeue IPU6 frame");
@@ -3043,6 +3199,8 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 			result = 1;
 			break;
 		}
+		if (ipu3)
+			capture_newest(&cap, &b, &plane);
 		int readers = sink_readers(&sink);
 		if (readers != last_readers) {
 			printf("bridge: %s\n", readers < 0 ? "readers_active unavailable; converting every frame" :
@@ -3053,9 +3211,17 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 			session_frames = 0;
 			tnr_reset();	/* the scene may have changed while idle */
 			ae_set_idle(&ae, !bridge_should_convert(readers));
+			af_wanted = 0;
 			if (bridge_should_convert(readers)) {
 				ae_wake(&ae);
-				af_start(&af);
+				/*
+				 * The scan holds the exposure still for over two seconds. After an idle stop that
+				 * can be a dark or white picture, which cannot be focused either: exposure first.
+				 */
+				if (ipu3)
+					af_wanted = 1;
+				else
+					af_start(&af);
 			}
 		}
 		if (idle_decide(&idle, readers, monotonic_s(), idle_stop_s) == IDLE_STOP) {
@@ -3071,11 +3237,12 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 			fflush(stdout);
 			continue;
 		}
+		unsigned int bytesused = cap.mplane ? plane.bytesused : b.bytesused;
 		const char *bad = (b.flags & V4L2_BUF_FLAG_ERROR) ? "error-marked" :
-			b.bytesused < (uint64_t)video.fmt.pix.bytesperline * video.fmt.pix.height ||
-			b.bytesused > buffers[b.index].length ? "short" : NULL;
+			bytesused < frame.captured_bytes ||
+			bytesused > buffers[b.index].length ? "short" : NULL;
 		if (bad) {
-			int give_up = frame_health_bad(&health, monotonic_s(), bad, b.flags, b.bytesused);
+			int give_up = frame_health_bad(&health, monotonic_s(), bad, b.flags, bytesused);
 			/* Keep the consumer fed with the last picture rather than nothing. */
 			if (!give_up && have_output && bridge_should_convert(readers) && !sink.channel &&
 			    sink_write(&sink, output, NULL)) {
@@ -3097,17 +3264,20 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 			fflush(stdout);
 			woke_at = -1;
 		}
+		const uint16_t *raw = buffers[b.index].data;
+		if (ipu3) {
+			ipu3_unpack(raw, &frame, unpacked);
+			raw = unpacked;
+		}
 		double mean_green = 0;
 		struct ipu6_channel_frame meta;
 		frame_meta(&meta, &ae, &b);
 		if (!bridge_should_convert(readers)) {
 			/* Idle: only the cheap sampled statistics, so exposure is right on resume. */
 			unsigned int unused_gain[3];
-			calculate_white_balance(buffers[b.index].data, video.fmt.pix.width,
-						video.fmt.pix.height, video.fmt.pix.bytesperline,
+			calculate_white_balance(raw, frame.width, frame.height, frame.stride,
 						unused_gain, &mean_green);
-		} else if (convert_bayer_yuyv(buffers[b.index].data, video.fmt.pix.width,
-					      video.fmt.pix.height, video.fmt.pix.bytesperline,
+		} else if (convert_bayer_yuyv(raw, frame.width, frame.height, frame.stride,
 					      output, OUT_FRAME_BYTES, &mean_green) ||
 			   sink_write(&sink, output, &meta)) {
 			fprintf(stderr, "convert or write loopback frame failed: %s\n", strerror(errno));
@@ -3116,9 +3286,17 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 		} else {
 			have_output = 1;
 		}
+		if (af_wanted && (!ae.fast || !ae.enabled)) {
+			af_wanted = 0;
+			af_start(&af);
+			/*
+			 * This frame still shows the old lens position, and the way from there is long. Counted for the
+			 * first step, a picture that was in focus would win the scan for the wrong end of the range.
+			 */
+			af.settle += 2;
+		}
 		int af_busy = bridge_should_convert(readers) &&
-			af_frame(&af, buffers[b.index].data, video.fmt.pix.width,
-				 video.fmt.pix.height, video.fmt.pix.bytesperline);
+			af_frame(&af, raw, frame.width, frame.height, frame.stride);
 		if (!af_busy)
 			ae_frame(&ae, mean_green);
 		frame_count++;
@@ -3126,13 +3304,17 @@ static int capture_to_loopback(const char *media_dev, const char *out_dev,
 		int converting = bridge_should_convert(readers);
 		if (converting)
 			session_frames++;
+		double stamp = b.timestamp.tv_sec + b.timestamp.tv_usec / 1e6;
+		if (session_frames == 1)
+			session_start = stamp;
+		else if (converting && session_frames == 61 && stamp > session_start)
+			printf("bridge: %.1f frames per second from the sensor\n", 60 / (stamp - session_start));
 		if (frame_count == 30 || frame_count % 900 == 0 ||
 		    (converting && (session_frames == 30 || session_frames % 300 == 0)))
-			log_cfa_phases(buffers[b.index].data, video.fmt.pix.width,
-				       video.fmt.pix.height, video.fmt.pix.bytesperline, frame_count);
+			log_cfa_phases(raw, frame.width, frame.height, frame.stride, frame_count);
 		if (converting && session_frames == 30)
-			raw_dump(profile->cal_prefix, buffers[b.index].data, video.fmt.pix.width,
-				 video.fmt.pix.height, video.fmt.pix.bytesperline, output, &ae);
+			raw_dump(profile->cal_prefix, raw, frame.width, frame.height, frame.stride,
+				 output, &ae);
 		if (ioctl(vfd, VIDIOC_QBUF, &b)) {
 			perror("requeue IPU6 frame");
 			result = 1;
@@ -3160,6 +3342,7 @@ done:
 	if (linked && setup_link(mfd, &path, path.output->flags))
 		fprintf(stderr, "could not restore IPU6 media link; reboot required\n");
 	free(output);
+	free(unpacked);
 	sink_close(&sink);
 	if (vfd >= 0) close(vfd);
 	if (cfd >= 0) close(cfd);
@@ -3198,15 +3381,16 @@ static void load_calibration(const char *arg, const char *prefix)
 
 struct bridge_options {
 	const struct sensor_profile *profile;
-	int rotate180;
+	int rotate180, flip;
 	double idle_stop;	/* seconds without a consumer before the stream stops; 0 = never */
 	int idle_stop_given;
 	const char *media, *output, *calibration;
 };
 
 /*
- * [--sensor ov5675|ov8856] [--rotate 0|180] [--idle-stop SECONDS] /dev/mediaN /dev/videoN
- * [calibration]. Without options: the front sensor, unrotated, idle stop after 15 s.
+ * [--sensor ov5675|ov8856|ov5693|ov8865] [--rotate 0|180|flip|mirror] [--idle-stop SECONDS] /dev/mediaN
+ * /dev/videoN [calibration]. Without options: the Latitude's front sensor, unrotated, idle stop after 15 s.
+ * flip exchanges top and bottom only, mirror left and right only (which is a flip and half a turn).
  */
 static int parse_bridge_args(int argc, char **argv, struct bridge_options *o)
 {
@@ -3223,6 +3407,10 @@ static int parse_bridge_args(int argc, char **argv, struct bridge_options *o)
 		} else if (!strcmp(argv[i], "--rotate")) {
 			if (!strcmp(argv[i + 1], "180"))
 				o->rotate180 = 1;
+			else if (!strcmp(argv[i + 1], "flip"))
+				o->flip = 1;
+			else if (!strcmp(argv[i + 1], "mirror"))
+				o->flip = o->rotate180 = 1;
 			else if (strcmp(argv[i + 1], "0"))
 				return -1;
 		} else if (!strcmp(argv[i], "--idle-stop")) {
@@ -3280,12 +3468,13 @@ int main(int argc, char **argv)
 	}
 #endif
 	if (parse_bridge_args(argc, argv, &o)) {
-		fprintf(stderr, "usage: %s [--sensor ov5675|ov8856] [--rotate 0|180] [--idle-stop SECONDS] "
+		fprintf(stderr, "usage: %s [--sensor ov5675|ov8856|ov5693|ov8865] [--rotate 0|180|flip|mirror] [--idle-stop SECONDS] "
 			"/dev/mediaN /dev/videoN|channel:CAMERA_ID [calibration dir or colour-matrix table]\n", argv[0]);
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	output_rotate180 = o.rotate180;
+	input_flip = o.flip;
 	idle_stop_s = o.idle_stop;
 	if (!o.idle_stop_given)
 		idle_stop_from_env(getenv("IPU6_IDLE_STOP"), &idle_stop_s);

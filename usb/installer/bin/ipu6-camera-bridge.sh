@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# Latitude 7320 Detachable IPU6 camera bridges: front OV5678 (ov5675 driver) on /dev/video64 and
-# rear OV8856 on /dev/video65. Each sensor has its own ipu6-loopback process that converts raw
+# Camera bridges of the Latitude 7320 Detachable (IPU6) and the Surface Pro 5 (IPU3): front on /dev/video64, rear
+# on /dev/video65 (which sensors: "machine" below). Each sensor has its own ipu6-loopback process that converts raw
 # frames to YUYV (1920x1080 by default, CAMERA_SIZE) on a v4l2loopback device, exposed to Android's USB camera HAL through a
 # fake UVC sysfs identity. The front is required; the rear is optional (CAMERA_REAR=0 in gbos.cfg
 # turns it off) and starts only once the front streams, so a rear failure never costs the front.
@@ -23,18 +23,48 @@ REAR_LABEL=GBOS_IPU6_Rear_Camera
 REAR_USB_VID=1209
 REAR_USB_PID=0001
 CAMERA_INFO=/vendor/etc/camera/internal_usb_camera_info.txtpb
-echo "=== Latitude 7320 IPU6 camera bridge $(date) ==="
+echo "=== Camera bridge $(date) ==="
 
-if ! grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null; then
-    echo "Not Latitude 7320 Detachable; refusing to start"
+# What differs between the machines this script serves.
+#   Latitude 7320 Detachable: IPU6, front OV5678 (the bridge's default sensor), rear OV8856.
+#   Surface Pro 5 (1796, LTE 1807): IPU3, front OV5693, rear OV8865. One size (1280x720; the sensors run in their
+#   binned modes, 1296x972 and 1632x1224) in builds of its own (installer/bin/ipu3/), so the Latitude's stay as
+#   they were tested. The firmware says that both sensors are mounted upside down; somebody who measured it on the
+#   same tablet found that the rear picture only has top and bottom exchanged and the front one is right, so that is
+#   what is done here (CAMERA_FRONT_ROTATION and CAMERA_REAR_ROTATION in gbos.cfg change it). The IPU3 has no
+#   firmware that can hang, so the sensors stop 5 s after the last app has closed the camera: the camera light goes
+#   out and the tablet can suspend. The libcamera plugin knows the Latitude's sensors only, so CAMERA_LIBCAMERA is
+#   ignored.
+# --- machine (tools/test_ipu6_camera_bridge.sh runs this block) ---
+DMI=${GBOS_DMI:-/sys/class/dmi/id}
+MACHINE=
+MEDIA=/dev/media0
+FRONT_SENSOR=ov5675 FRONT_ROTATION=0
+REAR_SENSOR=ov8856 REAR_ROTATION_DEFAULT=0
+IDLE_STOP_DEFAULT=0
+REAR_FOCAL=2.83 REAR_SIZE="3.6736 2.7597" REAR_PIXELS="3280 2464"
+if grep -qx 'Latitude 7320 Detachable' "$DMI/product_name" 2>/dev/null; then
+    MACHINE=latitude
+elif grep -qxE 'Surface_Pro_(1796|1807)' "$DMI/product_sku" 2>/dev/null; then
+    MACHINE=surface-pro-5
+    FRONT_SENSOR=ov5693 FRONT_ROTATION=0
+    REAR_SENSOR=ov8865 REAR_ROTATION_DEFAULT=flip
+    IDLE_STOP_DEFAULT=5
+    # 3264x2448 pixels of 1.4 um; the focal length is not known, 4.0 mm is usual for this sensor size.
+    REAR_FOCAL=4.0 REAR_SIZE="4.5696 3.4272" REAR_PIXELS="3264 2448"
+fi
+# --- end of machine ---
+if [ -z "$MACHINE" ]; then
+    echo "Not a Latitude 7320 Detachable or Surface Pro 5; refusing to start"
     exit 0
 fi
+echo "machine: $MACHINE, front $FRONT_SENSOR, rear $REAR_SENSOR"
 
 # gbos.cfg is read for a few keys only (sourcing it would let its names clash with this script's).
 # GBOS_CAMERA_USB_FALLBACK=1 (set when this script restarts itself after the libcamera cameras
 # failed, see below): CAMERA_LIBCAMERA reads as 0 for the rest of the boot.
 cfg() {
-    if [ "$1" = CAMERA_LIBCAMERA ] && [ "${GBOS_CAMERA_USB_FALLBACK:-0}" = 1 ]; then
+    if [ "$1" = CAMERA_LIBCAMERA ] && { [ "${GBOS_CAMERA_USB_FALLBACK:-0}" = 1 ] || [ "${MACHINE:-}" = surface-pro-5 ]; }; then
         echo 0
         return 0
     fi
@@ -55,6 +85,9 @@ case "$(cfg CAMERA_SIZE)" in
     *) echo "WARNING: CAMERA_SIZE=$(cfg CAMERA_SIZE) is not 1920x1080, 1280x720 or 640x480; using 1920x1080"
        OUT_W=1920 OUT_H=1080 SIZE_DIR= DESC_SUFFIX= ;;
 esac
+if [ "$MACHINE" = surface-pro-5 ]; then
+    OUT_W=1280 OUT_H=720 SIZE_DIR=/ipu3 DESC_SUFFIX=-1280x720
+fi
 FRONT_DESC=$SURFACE/latitude_fake_uvc_desc$DESC_SUFFIX.bin
 REAR_DESC=$SURFACE/latitude_rear_fake_uvc_desc$DESC_SUFFIX.bin
 # --- end of output size ---
@@ -77,12 +110,20 @@ if [ "$REAR" = 1 ] && { [ "$LC_MODE" = 1 ] || [ "$LC_MODE" = both ] || [ "$LC_MO
     [ "$LC_MODE" = test ] || LC_REAR=1
     echo "rear USB camera: off while CAMERA_LIBCAMERA=$(cfg CAMERA_LIBCAMERA) (its ID would clash with the libcamera camera)"
 fi
-REAR_ROTATION=$(cfg CAMERA_REAR_ROTATION)
-case "$REAR_ROTATION" in
-    ''|0) REAR_ROTATION=0 ;;
-    180) ;;
-    *) echo "WARNING: CAMERA_REAR_ROTATION=$REAR_ROTATION is not 0 or 180; using 0"; REAR_ROTATION=0 ;;
-esac
+# --- rotation (tools/test_ipu6_camera_bridge.sh runs this block) ---
+# rotation KEY DEFAULT: 0 or 180; on the Surface Pro 5 also flip (top and bottom only) and mirror (left and right only).
+rotation() {
+    value=$(cfg "$1")
+    case "$MACHINE:$value" in
+        *:0|*:180|surface-pro-5:flip|surface-pro-5:mirror) echo "$value" ;;
+        *:) echo "$2" ;;
+        *) echo "WARNING: $1=$value is not a rotation for this machine; using $2" >> "$LOG"
+           echo "$2" ;;
+    esac
+}
+REAR_ROTATION=$(rotation CAMERA_REAR_ROTATION "$REAR_ROTATION_DEFAULT")
+[ "$MACHINE" != surface-pro-5 ] || FRONT_ROTATION=$(rotation CAMERA_FRONT_ROTATION "$FRONT_ROTATION")
+# --- end of rotation ---
 if [ "$REAR" = 1 ] && [ ! -s "$REAR_DESC" ]; then
     echo "WARNING: missing rear UVC descriptor $REAR_DESC; rear camera off"
     REAR=0
@@ -110,13 +151,15 @@ fi
 # CAMERA_IDLE_STOP=0 keeps both sensors streaming as before; CAMERA_IDLE_STOP=15 is the bridge's own default.
 # Off unless set: on boot-13 (2026-11-19) the first idle stop hit "stream stop/close time out" in the ISYS and
 # the bridge never streamed again, so no app could open a camera. Until a restart works on hardware, empty or
-# invalid values mean 0 (never stop; system suspend stays blocked while the cameras stream).
+# invalid values mean 0 (never stop; system suspend stays blocked while the cameras stream). That is the
+# Latitude's IPU6; the Surface Pro 5 stops its sensors by default (IDLE_STOP_DEFAULT, above).
 IDLE_STOP=$(cfg CAMERA_IDLE_STOP)
 case "$IDLE_STOP" in
-    '') IDLE_STOP=0; echo "camera idle stop: off (set CAMERA_IDLE_STOP=15 in gbos.cfg to test it)" ;;
-    *[!0-9]*) echo "WARNING: CAMERA_IDLE_STOP=$IDLE_STOP is not a number of seconds; idle stop off"; IDLE_STOP=0 ;;
-    *) echo "camera idle stop: $IDLE_STOP s (0 = never)" ;;
+    '') IDLE_STOP=$IDLE_STOP_DEFAULT ;;
+    *[!0-9]*) echo "WARNING: CAMERA_IDLE_STOP=$IDLE_STOP is not a number of seconds; using $IDLE_STOP_DEFAULT"
+              IDLE_STOP=$IDLE_STOP_DEFAULT ;;
 esac
+echo "camera idle stop: $IDLE_STOP s (0 = never; CAMERA_IDLE_STOP in gbos.cfg)"
 export IPU6_IDLE_STOP="$IDLE_STOP"
 # CAMERA_RAW_DUMP=N in gbos.cfg: each bridge saves up to N raw frames, about one second into an app's
 # session, with the picture it made from it and its state, into this boot's log directory
@@ -128,6 +171,42 @@ case "$RAW_DUMP" in
     *) export IPU6_RAW_DUMP_DIR="$LOGDIR" IPU6_RAW_DUMP_MAX="$RAW_DUMP"
        echo "camera raw dumps: up to $RAW_DUMP per camera into $LOGDIR" ;;
 esac
+
+# Surface Pro 5: the IPU3's image processor registers a media device too, so the receiver is found by its name. The
+# sensors join it when their drivers have found the chips: the front is waited for, a missing rear is reported.
+# --- media device (tools/test_ipu6_camera_bridge.sh runs this block) ---
+if [ "$MACHINE" = surface-pro-5 ]; then
+    MEDIA_SYS=${GBOS_MEDIA_SYS:-/sys/bus/media/devices}
+    MEDIA=
+    tries=0
+    while [ -z "$MEDIA" ] && [ "$tries" -lt "${GBOS_MEDIA_TRIES:-15}" ]; do
+        for m in "$MEDIA_SYS"/media*; do
+            if [ "$(cat "$m/model" 2>/dev/null)" = "Intel IPU3 CIO2" ]; then
+                MEDIA=/dev/${m##*/}
+                break
+            fi
+        done
+        tries=$((tries + 1))
+        [ -n "$MEDIA" ] || sleep 1
+    done
+    sensor_ready() { grep -q "^$1 " "${GBOS_V4L_SYS:-/sys/class/video4linux}"/v4l-subdev*/name 2>/dev/null; }
+    while ! sensor_ready "$FRONT_SENSOR" && [ "$tries" -lt "${GBOS_MEDIA_TRIES:-15}" ]; do
+        tries=$((tries + 1))
+        sleep 1
+    done
+    for s in "$FRONT_SENSOR" "$REAR_SENSOR"; do
+        sensor_ready "$s" || echo "WARNING: camera sensor $s not found (see camera.txt and the kernel log)"
+    done
+    if [ -z "$MEDIA" ]; then
+        echo "ERROR: no IPU3 camera receiver (ipu3-cio2). i2c devices without a driver:"
+        for d in /sys/bus/i2c/devices/*-*; do
+            [ -e "$d/driver" ] || echo "  ${d##*/} $(cat "$d/name" 2>/dev/null)"
+        done
+        exit 1
+    fi
+    echo "media device: $MEDIA"
+fi
+# --- end of media device ---
 
 if [ "$LC_FRONT" != 1 ]; then
     if [ ! -e /dev/video64 ]; then
@@ -246,8 +325,9 @@ expose_uvc() {
 
 # Facing: the HAL takes lens data and facing for built-in cameras from $CAMERA_INFO by USB id
 # (one camera per facing). Google's copy lists front cameras only, so bind-mount a copy with
-# the rear entry added. Focal length and pixel size: OV8856_0BA801T3 tuning file record 13
-# (283 = 2.83 mm, 1.12 um pixels); the aperture is not known and 2.0 is assumed.
+# the rear entry added. Focal length and pixel size (REAR_FOCAL, REAR_SIZE, REAR_PIXELS): on the Latitude
+# from the OV8856_0BA801T3 tuning file, record 13 (283 = 2.83 mm, 1.12 um pixels); the aperture is not known
+# and 2.0 is assumed.
 add_rear_facing() {
     if grep -q " $CAMERA_INFO " /proc/mounts; then
         echo "rear facing: $CAMERA_INFO already replaced"
@@ -263,30 +343,30 @@ add_rear_facing() {
     fi
     info=$REAR_FAKE/internal_usb_camera_info.txtpb
     cp "$CAMERA_INFO" "$info" || return 1
-    cat >> "$info" <<'EOF'
+    cat >> "$info" <<EOF
 camera_modules {
-  key: "1209:0001" # gbOS: Latitude 7320 Detachable rear OV8856 (0BA801T3) via ipu6-loopback
+  key: "$REAR_USB_VID:$REAR_USB_PID" # gbOS: $MACHINE rear $REAR_SENSOR via ipu6-loopback
   value {
     lens_info {
-      available_focal_lengths: 2.83
+      available_focal_lengths: $REAR_FOCAL
       minimum_focus_distance: 0.30
       optimal_focus_distance: 1.5
       available_apertures: 2.0
     }
     sensor_info {
       physical_size {
-        width: 3.6736
-        height: 2.7597
+        width: ${REAR_SIZE% *}
+        height: ${REAR_SIZE#* }
       }
       pixel_array_size {
-        width: 3280
-        height: 2464
+        width: ${REAR_PIXELS% *}
+        height: ${REAR_PIXELS#* }
       }
       active_array {
         left: 0
         top: 0
-        right: 3280
-        bottom: 2464
+        right: ${REAR_PIXELS% *}
+        bottom: ${REAR_PIXELS#* }
       }
     }
     facing: FACING_BACK
@@ -458,7 +538,7 @@ if pgrep -f '/ipu6-loopback ' >/dev/null 2>&1; then
     echo "ERROR: bridge is already running outside this init service"
     exit 1
 else
-    "$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" --sensor "$FRONT_SENSOR" --rotate "$FRONT_ROTATION" "$MEDIA" "$FRONT_OUT" ${CAL:+"$CAL"} \
         > "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     echo "Started bridge pid=$BRIDGE_PID ($BRIDGE)"
@@ -469,7 +549,7 @@ if ! wait_active "$LOGDIR/camera-bridge-runtime.txt" "$BRIDGE_PID" && [ "$BRIDGE
     kill "$BRIDGE_PID" 2>/dev/null || true
     wait "$BRIDGE_PID" 2>/dev/null || true
     BRIDGE=$BRIDGE_CPU
-    "$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" --sensor "$FRONT_SENSOR" --rotate "$FRONT_ROTATION" "$MEDIA" "$FRONT_OUT" ${CAL:+"$CAL"} \
         >> "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     echo "Started bridge pid=$BRIDGE_PID ($BRIDGE)"
@@ -511,7 +591,7 @@ fi
 # --- end of rear bridge choice ---
 if [ "$REAR" = 1 ] || [ "$LC_REAR" = 1 ]; then
     [ "$REAR" = 1 ] && prepare_node 65
-    "$REAR_BRIDGE" --sensor ov8856 --rotate "$REAR_ROTATION" /dev/media0 "$REAR_OUT" ${CAL:+"$CAL"} \
+    "$REAR_BRIDGE" --sensor "$REAR_SENSOR" --rotate "$REAR_ROTATION" "$MEDIA" "$REAR_OUT" ${CAL:+"$CAL"} \
         > "$REAR_LOG" 2>&1 &
     REAR_PID_RUN=$!
     echo "Started rear bridge pid=$REAR_PID_RUN ($REAR_BRIDGE, output $REAR_OUT)"
@@ -565,13 +645,13 @@ EXIT_IDLE_FAILED=4
 FRONT_IDLE_STOP=$IDLE_STOP
 REAR_IDLE_STOP=$IDLE_STOP
 start_front() {
-    "$BRIDGE" --idle-stop "$FRONT_IDLE_STOP" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"} \
+    "$BRIDGE" --sensor "$FRONT_SENSOR" --rotate "$FRONT_ROTATION" --idle-stop "$FRONT_IDLE_STOP" "$MEDIA" "$FRONT_OUT" ${CAL:+"$CAL"} \
         >> "$LOGDIR/camera-bridge-runtime.txt" 2>&1 &
     BRIDGE_PID=$!
     FRONT_SINCE=$(date +%s)
 }
 start_rear() {
-    "$REAR_BRIDGE" --sensor ov8856 --rotate "$REAR_ROTATION" --idle-stop "$REAR_IDLE_STOP" /dev/media0 "$REAR_OUT" ${CAL:+"$CAL"} \
+    "$REAR_BRIDGE" --sensor "$REAR_SENSOR" --rotate "$REAR_ROTATION" --idle-stop "$REAR_IDLE_STOP" "$MEDIA" "$REAR_OUT" ${CAL:+"$CAL"} \
         >> "$REAR_LOG" 2>&1 &
     REAR_PID_RUN=$!
     REAR_SINCE=$(date +%s)

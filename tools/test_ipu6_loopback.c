@@ -26,11 +26,11 @@ static void ov5675_ae(struct ae_state *ae, int with_vblank)
 	memset(ae, 0, sizeof(*ae));
 	ae->fd = -1;
 	ae->enabled = 1;
-	ae->exposure = (struct ae_control){ V4L2_CID_EXPOSURE, 4, 2016, 2016, 2016, 1, 2016 };
-	ae->again = (struct ae_control){ V4L2_CID_ANALOGUE_GAIN, 128, 2047, 128, 128, 1, 128 };
-	ae->dgain = (struct ae_control){ V4L2_CID_DIGITAL_GAIN, 1024, 4095, 1024, 1024, 1, 1024 };
+	ae->exposure = (struct ae_control){ V4L2_CID_EXPOSURE, 4, 2016, 2016, 2016, 1, 2016, 1 };
+	ae->again = (struct ae_control){ V4L2_CID_ANALOGUE_GAIN, 128, 2047, 128, 128, 1, 128, 1 };
+	ae->dgain = (struct ae_control){ V4L2_CID_DIGITAL_GAIN, 1024, 4095, 1024, 1024, 1, 1024, 1 };
 	if (with_vblank)
-		ae->vblank = (struct ae_control){ V4L2_CID_VBLANK, 76, 30823, 76, 76, 1, 76 };
+		ae->vblank = (struct ae_control){ V4L2_CID_VBLANK, 76, 30823, 76, 76, 1, 76, 1 };
 	ae_frame_limits(ae, 1944);
 }
 

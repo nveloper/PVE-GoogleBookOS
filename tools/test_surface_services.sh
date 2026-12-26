@@ -1,6 +1,6 @@
 #!/bin/sh
 # Test of gbos_surface_services (usb/hook.sh): which machines start the camera bridge and the Surface sleep guard. A guard on the Surface
-# Pro 5 would keep it from ever suspending; the camera bridge on a Surface with an IPU3 would kill cameraserver.
+# Pro 5 would keep it from ever suspending; the camera bridge on another Surface with an IPU3 would kill cameraserver.
 # Run: sh tools/test_surface_services.sh
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +22,9 @@ check() { # NAME PRODUCT SKU EXPECTED(cam guard) [VAR=value...]
 }
 check "Surface Pro 5"            "Surface Pro" Surface_Pro_1796 ""
 check "Surface Pro 5 LTE"        "Surface Pro" Surface_Pro_1807 ""
+check "Pro 5, cameras"           "Surface Pro" Surface_Pro_1796 "cam" CAMERA_BRIDGE=1
+check "Pro 5 LTE, cameras"       "Surface Pro" Surface_Pro_1807 "cam" CAMERA_BRIDGE=1
+check "Pro 4, bridge on"         "Surface Pro 4" Surface_Pro_4 "guard" CAMERA_BRIDGE=1
 check "Pro 5, guard forced on"   "Surface Pro" Surface_Pro_1796 "guard" SLEEP_GUARD=1
 check "Surface Laptop 7"         "Surface Laptop for Business 7th Edition with Intel" x "cam guard"
 check "Surface Laptop 7 (,)"     "Microsoft Surface Laptop, 7th Edition" x "cam guard"
@@ -31,6 +34,7 @@ check "Surface Pro 4, guard off" "Surface Pro 4" Surface_Pro_4 "" SLEEP_GUARD=0
 check "Latitude 7320"            "Latitude 7320 Detachable" 0A45 "" SLEEP_GUARD=1
 check "Latitude 7320, bridge"    "Latitude 7320 Detachable" 0A45 "cam" CAMERA_BRIDGE=1
 check "other laptop"             "Latitude 5300" 08B8 "" SLEEP_GUARD=1 CAMERA_BRIDGE=1
+for s in gbos_camera gbos_sleep_guard; do grep -q "^service $s " "$ROOT/usb/hook.sh" || { echo "FAIL: no service $s"; fail=1; }; done
 grep -q '^  gbos_surface_services$' "$ROOT/usb/hook.sh" || { echo "FAIL: hook.sh never calls gbos_surface_services"; fail=1; }
 [ $fail = 0 ] && echo SURFACE_SERVICES_TEST_PASS
 exit $fail

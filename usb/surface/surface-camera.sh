@@ -5,8 +5,9 @@
 # to Android's USB Camera HAL via v4l2loopback (/dev/video42).
 # Hardware sensor streaming is gated on-demand (LED only lights when an app uses the camera).
 
-# The Latitude 7320 uses a separate, opt-in IPU6 bridge.
-if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null; then
+# The Latitude 7320 (IPU6) and the Surface Pro 5 (IPU3) use a separate, opt-in bridge.
+if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null ||
+   grep -qxE 'Surface_Pro_(1796|1807)' /sys/class/dmi/id/product_sku 2>/dev/null; then
     . /postinstall/gbos/gbos.cfg
     if [ "${CAMERA_BRIDGE:-0}" = 1 ]; then
         exec /system/bin/sh /postinstall/gbos/installer/bin/ipu6-camera-bridge.sh "$1"
@@ -14,8 +15,8 @@ if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/nul
     exit 0
 fi
 
-# A media node alone does not identify this Surface-specific sensor or pipeline, and neither does "Surface": the Surface Pro 4/5/6, Book
-# and Go have an IPU3 with a /dev/media0 of their own.
+# A media node alone does not identify this Surface-specific sensor or pipeline, and neither does "Surface": the Surface Pro 4 and 6,
+# Book and Go have an IPU3 with a /dev/media0 of their own.
 if ! grep -qi 'Surface Laptop.*7th Edition' /sys/class/dmi/id/product_name 2>/dev/null || [ ! -e /dev/media0 ]; then
     exit 0
 fi

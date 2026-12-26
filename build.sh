@@ -255,12 +255,12 @@ GBOS_FINGERPRINT=${GBOS_FINGERPRINT:-1}
 if [ "$GBOS_FINGERPRINT" = 1 ]; then
   echo "Goodix fingerprint HAL: will build from the local Android image and be enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
 else echo "Goodix fingerprint HAL: not rebuilt, the committed usb/gbos_fp is used (GBOS_FINGERPRINT=0)."; fi
-# Latitude 7320 cameras (IPU6 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
+# Latitude 7320 and Surface Pro 5 cameras (IPU6/IPU3 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
 # usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it.
 GBOS_IPU6_CAMERA_BRIDGE=${GBOS_IPU6_CAMERA_BRIDGE:-1}
 if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
-  echo "Latitude 7320 cameras: on (GBOS_IPU6_CAMERA_BRIDGE=0 to leave them off); calibration $( [ -d usb/camera ] && echo "from usb/camera/" || echo "missing (generic colour; copy gbos/camera/ from a working stick into usb/camera/)")."
-else echo "Latitude 7320 cameras: off (GBOS_IPU6_CAMERA_BRIDGE=0)."; fi
+  echo "Latitude 7320 and Surface Pro 5 cameras: on (GBOS_IPU6_CAMERA_BRIDGE=0 to leave them off); Latitude calibration $( [ -d usb/camera ] && echo "from usb/camera/" || echo "missing (generic colour; copy gbos/camera/ from a working stick into usb/camera/)")."
+else echo "Latitude 7320 and Surface Pro 5 cameras: off (GBOS_IPU6_CAMERA_BRIDGE=0)."; fi
 
 FREE_KB=$(df -k . | awk 'NR==2{print $4}'); [ "$FREE_KB" -gt 36000000 ] || printf '\nWARNING: only %d GB free here; about 35 GB are needed.\n' $((FREE_KB / 1000000))
 [ $DRY = 1 ] && { echo "(dry run: nothing changed)"; exit 0; }

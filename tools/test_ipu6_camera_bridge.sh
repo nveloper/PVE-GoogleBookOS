@@ -28,13 +28,13 @@ REAR_LABEL=GBOS_IPU6_Rear_Camera
 set -- video_nr=64,65 "card_label=$LOOPBACK_LABEL,$REAR_LABEL" exclusive_caps=1,1
 [ "$#" -eq 3 ]
 [ "$2" = card_label=GBOS_IPU6_Camera,GBOS_IPU6_Rear_Camera ]
-# The rear bridge runs the OV8856 profile on video65; the front command line is unchanged.
-grep -Fq '"$REAR_BRIDGE" --sensor ov8856 --rotate "$REAR_ROTATION" /dev/media0 "$REAR_OUT"' "$BRIDGE"
-grep -Fq '"$BRIDGE" /dev/media0 "$FRONT_OUT" ${CAL:+"$CAL"}' "$BRIDGE"
+# Each bridge gets its machine's sensor, rotation and media device (the machine block, run below).
+grep -Fq '"$REAR_BRIDGE" --sensor "$REAR_SENSOR" --rotate "$REAR_ROTATION" "$MEDIA" "$REAR_OUT"' "$BRIDGE"
+grep -Fq '"$BRIDGE" --sensor "$FRONT_SENSOR" --rotate "$FRONT_ROTATION" "$MEDIA" "$FRONT_OUT" ${CAL:+"$CAL"}' "$BRIDGE"
 grep -Fq 'REAR_LOG=$LOGDIR/camera-bridge-rear-runtime.txt' "$BRIDGE"
 # Order: the rear starts only after the front streams, and the HAL restart comes after both.
 front_ready=$(grep -n 'wait_active "$LOGDIR/camera-bridge-runtime.txt" "$BRIDGE_PID"' "$BRIDGE" | tail -n 1 | cut -d: -f1)
-rear_start=$(grep -n '"$REAR_BRIDGE" --sensor ov8856' "$BRIDGE" | head -n 1 | cut -d: -f1)
+rear_start=$(grep -n '"$REAR_BRIDGE" --sensor "$REAR_SENSOR"' "$BRIDGE" | head -n 1 | cut -d: -f1)
 rear_ready=$(grep -n 'wait_active "$REAR_LOG" "$REAR_PID_RUN"' "$BRIDGE" | cut -d: -f1)
 hal_restart=$(grep -n 'killall -9 android.hardware.camera.provider-usb-service' "$BRIDGE" | cut -d: -f1)
 [ -n "$front_ready" ] && [ -n "$rear_start" ] && [ -n "$rear_ready" ] && [ -n "$hal_restart" ]
@@ -145,7 +145,7 @@ for fn in strip_zeros uvc_uevent cfg add_rear_facing ran_long; do
     # A function ends at the first "}" line outside a here-document (the facing entry has some).
     awk -v fn="$fn" '$0 ~ "^" fn "\\(\\) \\{" { on = 1 }
         on { print }
-        on && /<<.EOF.$/ { doc = 1; next }
+        on && /<<.?EOF.?$/ { doc = 1; next }
         doc && /^EOF$/ { doc = 0; next }
         on && !doc && /^}/ { exit }' "$BRIDGE"
 done > "$tmp/functions.sh"
@@ -161,8 +161,82 @@ if ran_long $((now - 20)); then
     exit 1
 fi
 
-# The idle-stop setting: digits are exported; empty or anything else means 0 (off), because the first idle
-# stop on boot-13 left the bridge unable to restart.
+# What differs between the machines: sensors, rotation, media device, idle stop, rear lens data.
+machine_block=$(awk '/^# --- machine / { on = 1; next } /^# --- end of machine / { exit } on { print }' "$BRIDGE")
+mkdir -p "$tmp/dmi"
+machine_of() {	# product_name, product_sku -> the settings
+    printf '%s\n' "$1" > "$tmp/dmi/product_name"
+    printf '%s\n' "$2" > "$tmp/dmi/product_sku"
+    (
+        GBOS_DMI=$tmp/dmi
+        eval "$machine_block"
+        echo "$MACHINE $MEDIA $FRONT_SENSOR $FRONT_ROTATION $REAR_SENSOR $REAR_ROTATION_DEFAULT $IDLE_STOP_DEFAULT"
+    )
+}
+[ "$(machine_of 'Latitude 7320 Detachable' 0A45)" = "latitude /dev/media0 ov5675 0 ov8856 0 0" ]
+for sku in 1796 1807; do
+    [ "$(machine_of 'Surface Pro' Surface_Pro_$sku)" = "surface-pro-5 /dev/media0 ov5693 0 ov8865 flip 5" ]
+done
+# Siblings with an IPU3 are not covered, nor is anything else.
+[ -z "$(machine_of 'Surface Pro 4' Surface_Pro_4 | cut -d' ' -f1)" ]
+[ -z "$(machine_of 'Surface Pro 6' Surface_Pro_6_1796_Commercial | cut -d' ' -f1)" ]
+[ -z "$(machine_of 'Latitude 5300' 08B8 | cut -d' ' -f1)" ]
+# The Latitude's settings, for the parts below that need a machine.
+printf 'Latitude 7320 Detachable\n' > "$tmp/dmi/product_name"
+GBOS_DMI=$tmp/dmi
+eval "$machine_block"
+[ "$MACHINE" = latitude ]
+
+# Rotation settings: flip and mirror exist on the Surface Pro 5 only, and so does the front's setting.
+rotation_block=$(awk '/^# --- rotation / { on = 1; next } /^# --- end of rotation / { exit } on { print }' "$BRIDGE")
+turned() {	# machine, front default, rear default, CAMERA_FRONT_ROTATION, CAMERA_REAR_ROTATION -> "FRONT REAR"
+    (
+        cfg() { case "$1" in CAMERA_FRONT_ROTATION) printf '%s' "$c_front" ;; CAMERA_REAR_ROTATION) printf '%s' "$c_rear" ;; esac; }
+        MACHINE=$1 FRONT_ROTATION=$2 REAR_ROTATION_DEFAULT=$3 c_front=$4 c_rear=$5 LOG=$tmp/rotation.log
+        eval "$rotation_block"
+        echo "$FRONT_ROTATION $REAR_ROTATION"
+    )
+}
+[ "$(turned latitude 0 0 '' '')" = "0 0" ] && [ "$(turned latitude 0 0 180 180)" = "0 180" ]
+[ ! -e "$tmp/rotation.log" ]
+[ "$(turned latitude 0 0 '' flip)" = "0 0" ]
+grep -q 'CAMERA_REAR_ROTATION=flip is not a rotation for this machine; using 0' "$tmp/rotation.log"
+[ "$(turned surface-pro-5 0 flip '' '')" = "0 flip" ] && [ "$(turned surface-pro-5 0 flip 180 0)" = "180 0" ]
+[ "$(turned surface-pro-5 0 flip mirror 180)" = "mirror 180" ] && [ "$(turned surface-pro-5 0 flip x 90)" = "0 flip" ]
+
+# Surface Pro 5: the receiver is found by its name (the image processor is a media device too), and the front
+# sensor is waited for.
+media_block=$(awk '/^# --- media device / { on = 1; next } /^# --- end of media device / { exit } on { print }' "$BRIDGE")
+mkdir -p "$tmp/media/media0" "$tmp/media/media1" "$tmp/v4l/v4l-subdev0" "$tmp/v4l/v4l-subdev1"
+echo ipu3-imgu > "$tmp/media/media0/model"
+echo "Intel IPU3 CIO2" > "$tmp/media/media1/model"
+echo "ov5693 2-0036" > "$tmp/v4l/v4l-subdev0/name"
+echo "ipu3-csi2 0" > "$tmp/v4l/v4l-subdev1/name"
+media_of() {	# machine -> output, then the device
+    (
+        sleep() { :; }
+        MACHINE=$1 MEDIA=/dev/media0 FRONT_SENSOR=ov5693 REAR_SENSOR=ov8865
+        GBOS_MEDIA_SYS=$tmp/media GBOS_V4L_SYS=$tmp/v4l GBOS_MEDIA_TRIES=2
+        eval "$media_block"
+        echo "[$MEDIA]"
+    )
+}
+[ "$(media_of latitude)" = "[/dev/media0]" ]
+out=$(media_of surface-pro-5)
+[ "$(echo "$out" | tail -n 1)" = "[/dev/media1]" ]
+[ "$(echo "$out" | grep -c 'WARNING: camera sensor')" = 1 ]
+echo "$out" | grep -q 'camera sensor ov8865 not found'
+echo "ov8865 1-0010" > "$tmp/v4l/v4l-subdev1/name"
+[ "$(media_of surface-pro-5 | grep -c WARNING)" = 0 ]
+rm "$tmp/media/media1/model"
+if out=$(media_of surface-pro-5); then
+    echo "no receiver must end the launcher" >&2
+    exit 1
+fi
+echo "$out" | grep -q 'ERROR: no IPU3 camera receiver'
+
+# The idle-stop setting: digits are exported; empty or anything else means the machine's default. That is 0 (off)
+# on the Latitude, because the first idle stop on boot-13 left the bridge unable to restart.
 idle_block=$(awk '/^IDLE_STOP=\$\(cfg CAMERA_IDLE_STOP\)/ { on = 1 } on { print } on && /^export IPU6_IDLE_STOP=/ { exit }' "$BRIDGE")
 for value in 0 30 '' 1x; do
     out=$(cfg() { printf '%s' "$value"; }; unset IPU6_IDLE_STOP; eval "$idle_block"; echo "[${IPU6_IDLE_STOP-unset}]")
@@ -171,6 +245,7 @@ for value in 0 30 '' 1x; do
         *) echo "$out" | grep -qx '\[0\]' ;;
     esac
 done
+[ "$(cfg() { :; }; IDLE_STOP_DEFAULT=5; eval "$idle_block" > /dev/null; echo "$IPU6_IDLE_STOP")" = 5 ]
 
 # Supervisor, run for real with a fake bridge: a failed idle stop (status 4) restarts that bridge at once
 # with --idle-stop 0 without using up a restart; later exits (even 4 again) are ordinary restarts, so the
@@ -192,7 +267,7 @@ sup_out=$(
 [ "$(echo "$sup_out" | grep -c 'front idle stop failed; restarted front bridge pid=[0-9]* with idle stop off for this boot')" = 1 ]
 echo "$sup_out" | grep -q 'ERROR: front bridge out of restarts'
 [ "$(wc -l < "$tmp/args")" = 4 ]
-[ "$(grep -c '^--idle-stop 0 /dev/media0 /dev/video64' "$tmp/args")" = 4 ]
+[ "$(grep -c '^--sensor ov5675 --rotate 0 --idle-stop 0 /dev/media0 /dev/video64' "$tmp/args")" = 4 ]
 # A GPU bridge that exits is restarted with the CPU build.
 printf '#!/bin/sh\necho "GPU $*" >> "$FAKE_ARGS"\nexit 1\n' > "$tmp/fake-gpu"
 chmod +x "$tmp/fake-gpu"
@@ -209,9 +284,9 @@ sup_out=$(
 ) || true
 echo "$sup_out" | grep -q 'GPU bridge exited; restarts use the CPU converter'
 ! grep -q '^GPU' "$tmp/args"
-[ "$(grep -c '^--idle-stop 0 /dev/media0 /dev/video64' "$tmp/args")" = 3 ]
+[ "$(grep -c '^--sensor ov5675 --rotate 0 --idle-stop 0 /dev/media0 /dev/video64' "$tmp/args")" = 3 ]
 # The rear gets its own switch; the front's setting is untouched by it.
-grep -Fq '"$REAR_BRIDGE" --sensor ov8856 --rotate "$REAR_ROTATION" --idle-stop "$REAR_IDLE_STOP" /dev/media0 "$REAR_OUT"' "$BRIDGE"
+grep -Fq '"$REAR_BRIDGE" --sensor "$REAR_SENSOR" --rotate "$REAR_ROTATION" --idle-stop "$REAR_IDLE_STOP" "$MEDIA" "$REAR_OUT"' "$BRIDGE"
 # A rear GPU bridge that exits is restarted with its CPU build, and keeps its output (here the
 # libcamera frame channel); the front's choice is not touched.
 : > "$tmp/args"
@@ -351,6 +426,11 @@ S=/postinstall/gbos/surface
 # 1280x960 (no CameraX video quality: the app crashed on boot-18) and anything else: the default.
 [ "$(size_of 1280x960)" = "$(size_of '')" ]
 [ "$(size_of 800x600)" = "$(size_of '')" ]
+# Surface Pro 5: one size, builds of its own, whatever CAMERA_SIZE says.
+for value in '' 1920x1080 640x480; do
+    [ "$(MACHINE=surface-pro-5; size_of "$value")" = "1280 720 /ipu3 $S/latitude_fake_uvc_desc-1280x720.bin $S/latitude_rear_fake_uvc_desc-1280x720.bin" ]
+done
+[ -x "$ROOT/usb/installer/bin/ipu3/ipu6-loopback" ] && [ -x "$ROOT/usb/installer/bin/ipu3/vulkan/ipu6-loopback" ]
 grep -Fq 'BRIDGE_CPU=/postinstall/gbos/installer/bin$SIZE_DIR/ipu6-loopback' "$BRIDGE"
 grep -Fq 'BRIDGE_GPU=/postinstall/gbos/installer/bin$SIZE_DIR/vulkan/ipu6-loopback' "$BRIDGE"
 for size in 1280x720 640x480; do
@@ -411,6 +491,8 @@ grep -Fq "key: \"$REAR_USB_VID:$REAR_USB_PID\"" "$merged"
 [ "$(grep -c 'facing: FACING_BACK' "$merged")" -eq 1 ]
 [ "$(grep -c 'facing: FACING_FRONT' "$merged")" -eq 1 ]
 grep -Fq 'available_focal_lengths: 2.83' "$merged"
+grep -Fq 'width: 3.6736' "$merged" && grep -Fq 'height: 2.7597' "$merged"
+grep -Fq 'right: 3280' "$merged" && grep -Fq 'bottom: 2464' "$merged"
 opens=$(tr -cd '{' < "$merged" | wc -c)
 closes=$(tr -cd '}' < "$merged" | wc -c)
 [ "$opens" -eq "$closes" ]
@@ -428,6 +510,10 @@ sed() { if [ "$#" -eq 3 ] && [ "$3" = /postinstall/gbos/gbos.cfg ]; then command
 [ "$(cfg CAMERA_REAR)" = 0 ]
 [ "$(cfg CAMERA_REAR_ROTATION)" = 180 ]
 [ -z "$(cfg CAMERA_MISSING)" ]
+# The libcamera plugin knows the Latitude's sensors only.
+printf 'CAMERA_LIBCAMERA=both\n' >> "$tmp/gbos.cfg"
+[ "$(cfg CAMERA_LIBCAMERA)" = both ]
+[ "$(MACHINE=surface-pro-5; cfg CAMERA_LIBCAMERA)" = 0 ]
 unset -f sed
 
 echo IPU6_CAMERA_BRIDGE_TEST_PASS

@@ -147,15 +147,19 @@ gbos_enable_image_debug_logs() {
 # Full logcat and verbose diagnostics are opt-in for a specific image; keep the source config unchanged.
 gbos_enable_image_debug_logs "$G/gbos.cfg"
 
-# Build a deliberately opt-in Latitude 7320 camera/fingerprint diagnostic image without changing usb/gbos.cfg.
+# Turn on the cameras of the Latitude 7320 and the Surface Pro 5 (and the Latitude's fingerprint reader) in this image without changing
+# usb/gbos.cfg.
 if [ "${GBOS_IPU6_CAMERA_BRIDGE:-0}" = 1 ]; then
   for payload in \
       "$G/installer/bin/ipu6-camera-bridge.sh" \
       "$G/installer/bin/ipu6-loopback" \
+      "$G/installer/bin/ipu3/ipu6-loopback" \
       "$G/kmod/v4l2loopback.ko" \
       "$G/surface/fake_uvc_desc.bin" \
       "$G/surface/latitude_fake_uvc_desc.bin" \
-      "$G/surface/latitude_rear_fake_uvc_desc.bin"; do
+      "$G/surface/latitude_rear_fake_uvc_desc.bin" \
+      "$G/surface/latitude_fake_uvc_desc-1280x720.bin" \
+      "$G/surface/latitude_rear_fake_uvc_desc-1280x720.bin"; do
     [ -s "$payload" ] || { echo "missing IPU6 bridge test payload: $payload" >&2; exit 1; }
   done
   for setting in CAMERA_BRIDGE FINGERPRINT; do
