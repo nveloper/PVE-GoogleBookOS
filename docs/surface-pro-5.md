@@ -32,10 +32,13 @@
 docker build --platform linux/amd64 -t gbos-kbuild kernel/docker   # 빌드 환경 (한 번만)
 sh kernel/fetch_kernel_sources.sh   # 커널 소스와 컴파일러 (한 번만)
 sh kernel/build_kernel.sh           # usb/out/BOOTX64.EFI 와 usb/modules/
-./build.sh --looper --data-size 16  # 데이터가 USB에 저장되는 이미지 (32GB 이상 USB). Google OS를 내려받는다
+GBOS_FINGERPRINT=0 ./build.sh --looper --data-size 16  # 데이터가 USB에 저장되는 이미지 (32GB 이상 USB). Google OS를 내려받는다
 ```
 
 - **4GB 기본형을 USB로 시험할 때는 `--looper`를 씁니다.** 설치용 이미지(`--standard`)의 라이브 모드는 `/data` 전체를 메모리에 두므로 4GB에서는 메모리가 부족해지기 쉽습니다.
+- `GBOS_FINGERPRINT=0`은 Latitude 7320용 지문 모듈을 뺍니다. 빼지 않으면 `gbos-erofs` 도커 이미지 등이 없을 때 그 단계에서 빌드가 멈춥니다.
+- 이미지 조립에도 도커가 필요합니다. 빈 디스크 공간은 25GB 이상을 권합니다.
+- gitlab.com이 요청이 많다며 막으면(429) 빌드가 이유를 알리고 끝납니다. 잠시 뒤 다시 실행하면 받은 것은 두고 이어서 합니다.
 - `--standard`는 내장 디스크에 설치할 때 씁니다. 설치한 뒤에는 데이터가 디스크에 저장됩니다.
 - 옵션 없이 실행하면 빌드하는 PC에 맞춘 이미지가 기본값이므로, 다른 PC에서 만들 때는 둘 중 하나를 꼭 붙여야 합니다.
 
@@ -130,9 +133,10 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 | QEMU 부팅 | `run_isa_qemu.py` 통과(`ISA_EMU_TEST_PASS`, 19개 항목) |
 | 새 모듈 적재 | SP5용 드라이버와 i915, Wi-Fi, 블루투스 모듈이 QEMU에서 모두 적재됨. `surface_gpe`는 DMI를 SP5로 흉내 냈을 때 적재됨. **실제 하드웨어와 붙는지는 확인하지 못함** |
 | 터치 | 가상의 `1B96:001F` 장치를 QEMU에 만들어 실제 `iptsd-run.sh`와 iptsd로 시험. 두 손가락이 동시에 잡히고, 좌표가 SP5 설정대로 반전되며, 떼면 사라짐. 새 커널에서 32회 중 31회 통과. 1회는 시험 프로그램이 장치를 기다리지 않고 바로 끝났으며, 같은 조건으로 재현되지 않아 원인을 모름 |
-| zram | 새 커널로 QEMU에서 시험. 4GB에서 2,879MB가 켜지고 `switch_root` 뒤에도 유지됨. 8GB에서는 켜지지 않음. RAM을 1GB로 줄여 메모리를 채우면 zram 없이는 커널이 멈추고, 있으면 파일이 모두 온전함. **Android 위에서의 체감은 확인하지 못함** |
+| zram | 새 커널로 QEMU에서 시험. 4GB에서 2,879MB가 켜지고 `switch_root` 뒤에도 유지됨. 8GB에서는 켜지지 않음. RAM을 1GB로 줄여 메모리를 채우면 zram 없이는 커널이 멈추고, 있으면 파일이 모두 온전함. **실제로 앱을 쓸 때의 체감은 확인하지 못함** |
 | 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh`, `tools/test_zram_swap.sh` 통과 |
-| `./build.sh` 전체 | **하지 않음.** Google OS(7.7 GB)를 받아야 함. 펌웨어 단계와 iptsd 빌드는 따로 실행해 확인 |
+| `./build.sh` 전체 | 새로 받은 브랜치와 커널 빌드 결과물로 `GBOS_FINGERPRINT=0 ./build.sh --looper --data-size 16`을 끝까지 실행해 이미지(26.4GB)를 만듦. 이미지 조립용 컨테이너는 Alpine 대신 Ubuntu의 같은 도구를 사용 |
+| 이미지 부팅 | QEMU 10.2(UEFI, RAM 4GB, SP5의 DMI, KVM 없음)에서 Android 부팅 완료(`sys.boot_completed=1`)까지 확인. `/data`는 USB의 `GBOS_DATA`, zram 스왑 2.9GB 유지, 메모리 부족이나 충돌 기록 없음, 터치 서비스가 시작되어 장치를 기다림. 화면은 가상 GPU로 그린 것이라 Intel 그래픽은 확인하지 못함. Ubuntu 24.04의 QEMU 8.2에서는 Android `init`이 SIGSEGV로 죽지만, 배포 커널 #68도 똑같으므로 이 변경과 무관함(`docs/proxmox-ve.md`에 적힌 에뮬레이션 문제) |
 | 실기 | **하지 않음.** 부팅, Wi-Fi, 배터리, 버튼, 카메라 센서 인식, 절전은 실기에서만 확인할 수 있음 |
 
 ## 진행 순서
