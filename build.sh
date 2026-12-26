@@ -249,12 +249,12 @@ if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
 else
   echo "Experimental Sensors sub-HAL: not included (set GBOS_SENSOR_BUILD_INPUTS to the prepared compact build inputs)."
 fi
-# GBOS_FINGERPRINT=0 ./build.sh leaves the Goodix fingerprint HAL out: it is for the Latitude 7320 only, and building it needs the docker
-# images gbos-erofs and gbos-kbuild and the volume gbos-ksrc (several GB, README.md).
+# GBOS_FINGERPRINT=0 ./build.sh does not rebuild the Goodix fingerprint HAL (Latitude 7320 only) and ships the committed usb/gbos_fp:
+# building it needs the docker images gbos-erofs and gbos-kbuild and the volume gbos-ksrc (several GB, README.md).
 GBOS_FINGERPRINT=${GBOS_FINGERPRINT:-1}
 if [ "$GBOS_FINGERPRINT" = 1 ]; then
   echo "Goodix fingerprint HAL: will build from the local Android image and be enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
-else echo "Goodix fingerprint HAL: off (GBOS_FINGERPRINT=0)."; fi
+else echo "Goodix fingerprint HAL: not rebuilt, the committed usb/gbos_fp is used (GBOS_FINGERPRINT=0)."; fi
 # Latitude 7320 cameras (IPU6 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
 # usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it.
 GBOS_IPU6_CAMERA_BRIDGE=${GBOS_IPU6_CAMERA_BRIDGE:-1}
@@ -346,7 +346,7 @@ fi
 if [ "$GBOS_FINGERPRINT" = 1 ]; then
   say "Building Goodix 27c6:6384 fingerprint HAL"
   sh fingerprint/build_image.sh lapis/parts
-else rm -f usb/gbos_fp; fi   # one from an earlier build would still be copied into the image
+fi
 
 if [ "$BUILD_TYPE" = "dualboot" ]; then
   [ -n "$TARGET_DISK" ] || die "Target disk required for dualboot. Pass --target /dev/sdX"

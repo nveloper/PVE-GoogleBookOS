@@ -38,7 +38,7 @@ git clone https://github.com/nveloper/PVE-GoogleBookOS && cd PVE-GoogleBookOS
 
 결과는 `dist/gbOS86-YYYYMMDD.img`입니다.
 
-- 지문 HAL 단계에서 `gbos-erofs`, `gbos-kbuild`, `gbos-ksrc`가 없다며 멈추면 `GBOS_FINGERPRINT=0 ./build.sh --standard`로 이 단계를 뺄 수 있습니다(Latitude 7320에서만 씁니다). 빌드하려면 먼저 준비하세요. 내려받는 양이 수 GB입니다.
+- 지문 HAL 단계에서 `gbos-erofs`, `gbos-kbuild`, `gbos-ksrc`가 없다며 멈추면 `GBOS_FINGERPRINT=0 ./build.sh --standard`로 이 단계를 건너뛰고 저장소에 있는 파일을 씁니다(Latitude 7320에서만 필요합니다). 빌드하려면 먼저 준비하세요. 내려받는 양이 수 GB입니다.
   ```sh
   docker build -t gbos-erofs tools/erofs-docker
   docker build -t gbos-kbuild kernel/docker

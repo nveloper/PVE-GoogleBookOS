@@ -38,7 +38,7 @@ git clone https://github.com/nveloper/PVE-GoogleBookOS && cd PVE-GoogleBookOS
 
 The result is `dist/gbOS86-YYYYMMDD.img`.
 
-- If the fingerprint HAL step stops because `gbos-erofs`, `gbos-kbuild` or `gbos-ksrc` is missing: `GBOS_FINGERPRINT=0 ./build.sh --standard` leaves it out (only the Latitude 7320 uses it). To build it, prepare them first (several GB of downloads):
+- If the fingerprint HAL step stops because `gbos-erofs`, `gbos-kbuild` or `gbos-ksrc` is missing: `GBOS_FINGERPRINT=0 ./build.sh --standard` skips it and uses the committed file (only the Latitude 7320 needs it). To build it, prepare them first (several GB of downloads):
   ```sh
   docker build -t gbos-erofs tools/erofs-docker
   docker build -t gbos-kbuild kernel/docker
