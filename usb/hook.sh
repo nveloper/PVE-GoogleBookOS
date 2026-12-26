@@ -927,15 +927,17 @@ gbos_system_log() { # NAME
   echo "/postinstall/gbos/logs/boot-$N/$1"
 }
 
-# Sets SURFACESTART, the init lines that start the camera bridge and the Surface sleep guard on the machines they were made for.
+# Sets SURFACESTART, the init lines that start the camera bridge, the Surface sleep guard and the sleep log on the machines they were
+# made for.
 # Camera bridge: the Surface Laptop 7 (IPU7) and, with CAMERA_BRIDGE=1, the Latitude 7320 (IPU6) and the Surface Pro 5 (IPU3). Not every
 # Surface: the others with an IPU3 (Pro 4 and 6, Book, Go) have a /dev/media0 too, and surface-camera.sh would restart cameraserver there
 # for nothing.
 # Sleep guard: it holds a wakelock, so the machine never suspends. Surface machines get it except the Surface Pro 5 (its product name is
 # just "Surface Pro", so it is known by its SKU; 1807 is the LTE model). SLEEP_GUARD=1 or 0 in gbos.cfg turns it on or off on any Surface.
+# Sleep log (surface/sleep-log.sh): on the Surface machines without the guard, how well they sleep, in logs/boot-N/sleep.txt.
 gbos_surface_services() {
   _ss_id=${SYSFS:-/sys}/class/dmi/id
-  _ss_cam=0; _ss_guard=0
+  _ss_cam=0; _ss_guard=0; _ss_log=0
   if grep -qi 'Surface Laptop.*7th Edition' "$_ss_id/product_name" 2>/dev/null; then _ss_cam=1
   elif [ "${CAMERA_BRIDGE:-0}" = 1 ] && { grep -qx 'Latitude 7320 Detachable' "$_ss_id/product_name" ||
          grep -qxE 'Surface_Pro_(1796|1807)' "$_ss_id/product_sku"; } 2>/dev/null; then _ss_cam=1; fi
@@ -944,12 +946,15 @@ gbos_surface_services() {
       0|1) _ss_guard=$SLEEP_GUARD;;
       *) grep -qxE 'Surface_Pro_(1796|1807)' "$_ss_id/product_sku" 2>/dev/null || _ss_guard=1;;
     esac
-    log "hook: Surface ($(cat "$_ss_id/product_name" 2>/dev/null), SKU $(cat "$_ss_id/product_sku" 2>/dev/null)): camera bridge $_ss_cam, sleep guard $_ss_guard"
+    [ $_ss_guard = 1 ] || _ss_log=1
+    log "hook: Surface ($(cat "$_ss_id/product_name" 2>/dev/null), SKU $(cat "$_ss_id/product_sku" 2>/dev/null)): camera bridge $_ss_cam, sleep guard $_ss_guard, sleep log $_ss_log"
   fi
   SURFACESTART=
   [ $_ss_cam = 0 ] || SURFACESTART="start gbos_camera"
   [ $_ss_guard = 0 ] || SURFACESTART="${SURFACESTART:+$SURFACESTART
     }start gbos_sleep_guard"
+  [ $_ss_log = 0 ] || SURFACESTART="${SURFACESTART:+$SURFACESTART
+    }start gbos_sleep_log"
   [ -n "$SURFACESTART" ] || SURFACESTART="# gbos: no DMI-approved camera bridge or Surface sleep guard"
 }
 
@@ -1307,6 +1312,14 @@ service gbos_sleep_guard /system/bin/sh /postinstall/gbos/surface/sleep-guard.sh
     user root
     group root
     seclabel u:r:shell:s0
+    disabled
+
+# How well a Surface without the guard sleeps: logs/boot-N/sleep.txt
+service gbos_sleep_log /system/bin/sh /postinstall/gbos/surface/sleep-log.sh $N
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
     disabled
 
 # ACCESSIBILITY=talkback in gbos.cfg: switch Google's TalkBack screen reader on (users 0 and 10, as gbos_skip_setup) so a blind user gets speech

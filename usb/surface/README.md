@@ -13,6 +13,7 @@ Copied to the stick as `gbos/surface/` (and by the installer to the internal dis
 | `surface-camera.sh` | started by the `gbos_camera` service in `hook.sh`. Surface Laptop 7: loads v4l2loopback, sets up fake UVC sysfs node, and starts `surface-webcam`. Surface Pro 5 and Latitude 7320: runs `installer/bin/ipu6-camera-bridge.sh` when `CAMERA_BRIDGE=1` |
 | `fake_uvc_desc.bin` | UVC binary descriptors presented to Android USB camera HAL |
 | `sleep-guard.sh` | started by the `gbos_sleep_guard` service in `hook.sh`; monitors lid state, prevents s2idle freezes, and manages power profiles. Made for the Surface Laptop 7; every Surface except the Surface Pro 5 runs it (`SLEEP_GUARD` in `gbos.cfg` changes that) |
+| `sleep-log.sh` | started by the `gbos_sleep_log` service in `hook.sh` on every Surface that runs without the sleep guard; only watches, and writes to `logs/boot-N/sleep.txt` how long the machine slept, how much of that in S0ix, what woke it and the battery used |
 | `iptsd`, `iptsd-check-device` | static binaries, **not committed**: built by `tools/build_surface_tools.sh`, which `build.sh` runs when they are missing (alex-lentz/iptsd, a fork of linux-surface/iptsd with Surface Laptop 7 support, plus `tools/iptsd/0004-...patch`) |
 | `surface-webcam` | static binary, **not committed**: built from `kernel/surface-webcam.c` by `tools/build_surface_tools.sh`. Bridges raw IPU7 CSI-2 sensor to v4l2loopback with dynamic scaling, center crop (4:3 / 16:9), and on-demand sensor power gating |
 
