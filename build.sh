@@ -192,6 +192,17 @@ have_mods() {
   }
 }
 have_swr() { [ -f usb/patched/vulkan.swiftshader.so ]; }
+# linux-firmware files the firmware bundle does not have, from the commit it was made from (usb/firmware/FIRMWARE_SOURCE.txt).
+# SOURCE:DESTINATION:SHA256, destination relative to usb/firmware/.
+REL_LINUX_FW=https://gitlab.com/kernel-firmware/linux-firmware/-/raw/12dfe670ce7c5987a60fab36d974c4a7d2a6eeeb
+IPU3_FW=irci_irci_ecr-master_20161208_0213_20170112_1500.bin
+SURFACE_FW="mrvl/pcie8897_uapsta.bin:mrvl/pcie8897_uapsta.bin:cf4f51f41bd7ef4d7fe65fb76b8a2a0897bc70a0742bc4aea13d93b03fffd03a
+LICENSES/LICENCE.NXP:mrvl/LICENCE.NXP:043048cbf0e5dd45ed58855949c41aa4b447751a871a36d80a23e398bbf3746d
+intel/ipu/$IPU3_FW:intel/ipu/$IPU3_FW:f538714042e694b0e13eedea6a84bfe9b2c94416c0031f6a1a3e8a7cedb29b7c
+LICENSES/LICENSE.ipu3_firmware:intel/ipu/LICENSE.ipu3_firmware:22324f462d5c82e0ea4e265413af7b019454e478112822d21ed0c65eb3cb3cc2"
+have_surface_fw() { for f in $SURFACE_FW; do f=${f#*:}; [ -f "usb/firmware/${f%%:*}" ] || return 1; done; }
+have_surface_tools() { [ -x usb/surface/iptsd ] && [ -x usb/surface/iptsd-check-device ]; }
+GBOS_SURFACE_TOOLS=${GBOS_SURFACE_TOOLS:-1}
 have_ksu() { [ -f usb/ksu/manager.apk ] && [ -f usb/ksu/ksud ]; }
 have_parts() {
   [ -f build/super.img ] && [ -f build/super.layout ] && return 0
@@ -215,6 +226,8 @@ have_parts || NEED="$NEED\n  - Google's recovery image: $GOOGLE (7.7 GB, from dl
 have_mods || NEED="$NEED\n  - $MODS (14 MB, from this project's GitHub release)"
 [ -f usb/firmware/rtl_nic/rtl8168h-2.fw ] || NEED="$NEED\n  - $FW (70 MB, from this project's GitHub release)"
 [ "${GBOS_IPU6_CAMERA_BRIDGE:-1}" != 1 ] || [ -f usb/firmware/intel/ipu/ipu6_fw.bin ] || NEED="$NEED\n  - ipu6_fw.bin + LICENSE (Latitude 7320 cameras, about 1 MB, from Intel's ipu6-camera-bins on GitHub)"
+have_surface_fw || NEED="$NEED\n  - Surface Pro 4/5/6 Wi-Fi and camera firmware (2 MB, from linux-firmware on gitlab.com)"
+[ "$GBOS_SURFACE_TOOLS" != 1 ] || have_surface_tools || NEED="$NEED\n  - build tools and sources for the Surface touch daemon, in docker (a few hundred MB; GBOS_SURFACE_TOOLS=0 to skip)"
 have_swr || NEED="$NEED\n  - $SWR (software GPU driver for AMD graphics, 6 MB, from this project's GitHub release)"
 have_ksu || NEED="$NEED\n  - $KSU_APK + $KSUD (19 MB, from the KernelSU release on GitHub)"
 if [ -z "$NEED" ]; then say "everything is already downloaded"; else
@@ -284,6 +297,21 @@ if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
       die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
     sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
   ) || die "the Latitude 7320 camera payload is incomplete (above); GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without the cameras"
+fi
+# Surface Pro 4/5/6 and siblings: Marvell Wi-Fi/Bluetooth and IPU3 camera firmware (docs/surface-pro-5.md), not in the bundle above.
+if have_surface_fw; then say "    Surface Wi-Fi and camera firmware: present"
+else
+  for f in $SURFACE_FW; do
+    _rest=${f#*:}; _dst=usb/firmware/${_rest%%:*}
+    [ -f "$_dst" ] || fetch "$REL_LINUX_FW/${f%%:*}" "$_dst" "${f##*:}"
+  done
+fi
+# Surface touch: iptsd is not committed (tools/build_surface_tools.sh builds it with docker). Without it the image is complete for other
+# laptops, so a failure is a warning. GBOS_SURFACE_TOOLS=0 skips it.
+if [ "$GBOS_SURFACE_TOOLS" = 1 ] && ! have_surface_tools; then
+  say "    Surface touch daemon (iptsd): building"
+  sh tools/build_surface_tools.sh || true
+  have_surface_tools || printf '\nWARNING: no iptsd in this image: no multitouch on the Surface Pro 5 (tools/build_surface_tools.sh failed, above).\n'
 fi
 if ! have_swr; then
   # Only AMD laptops need it: a failed download is a warning, not the end of the build (Intel images are complete without it).
