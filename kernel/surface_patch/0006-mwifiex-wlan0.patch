@@ -1,0 +1,19 @@
+mwifiex: name the station interface wlan0
+
+Every other Wi-Fi driver here calls it "wlan%d"; mwifiex says "mlan%d", which udev renames on an ordinary Linux. There is no udev here
+and Android looks for wlan0. Done in the driver, not at boot, because a firmware reset creates the interface again.
+License: GPL-2.0, as the kernel files it changes
+
+diff --git a/drivers/net/wireless/marvell/mwifiex/main.c b/drivers/net/wireless/marvell/mwifiex/main.c
+index ff177b06f42d..7f70a03c2210 100644
+--- a/drivers/net/wireless/marvell/mwifiex/main.c
++++ b/drivers/net/wireless/marvell/mwifiex/main.c
+@@ -605,7 +605,7 @@ static int _mwifiex_fw_dpc(const struct firmware *firmware, void *context)
+ 	rtnl_lock();
+ 	wiphy_lock(adapter->wiphy);
+ 	/* Create station interface by default */
+-	wdev = mwifiex_add_virtual_intf(adapter->wiphy, "mlan%d", NET_NAME_ENUM,
++	wdev = mwifiex_add_virtual_intf(adapter->wiphy, "wlan%d", NET_NAME_ENUM,
+ 					NL80211_IFTYPE_STATION, NULL);
+ 	if (IS_ERR(wdev)) {
+ 		mwifiex_dbg(adapter, ERROR,

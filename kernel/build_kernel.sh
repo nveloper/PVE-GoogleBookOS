@@ -10,7 +10,7 @@
 #   JOBS         parallel compile jobs (default: nproc)
 #
 # What it does:
-#   1. applies the patches (isa_emu, ashmem, i915 colours, SELinux, Surface, ALC269, SoundWire) and
+#   1. applies the patches (isa_emu, ashmem, i915 colours, SELinux, Surface, ALC269, SoundWire, kernel/surface_patch/) and
 #      KernelSU (kernel/kernelsu/apply.sh)
 #   2. writes the config (kernel/configure_whl.py --generic), the kernel command line and the
 #      initramfs path, then olddefconfig
@@ -27,6 +27,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 JOBS=${2:-$(nproc)}
 VOL=${GBOS_KERNEL_VOLUME:-gbos-ksrc}
 C=${CLANG_DIR:-/build/inputs/clang-r584948b}
+
+# The stage0 initramfs (step 4) contains busybox. Without this check a missing one stopped the build only after everything was compiled.
+[ -x "$ROOT/kernel/out/busybox" ] || sh "$ROOT/tools/fetch_busybox.sh"
 
 # The base config: the one embedded in the shipped kernel, unless one is given.
 BASE=${1:-}
@@ -75,6 +78,7 @@ done
 python3 \$P/sdw_sl7.py /build/src > /dev/null
 python3 \$P/sdw_link_skip.py /build/src > /dev/null
 python3 /host/kernel/isa_emu_patch/camera_7320.py /build/src
+P=/host/kernel/surface_patch sh /host/kernel/surface_patch/apply.sh
 P=/host/kernel/kernelsu sh /host/kernel/kernelsu/apply.sh | tail -2
 
 # 2. the config

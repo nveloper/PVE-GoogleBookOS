@@ -1,0 +1,59 @@
+media: i2c: ov8865, ov5693: program the sensor mode when streaming starts
+
+Both drivers write the mode registers only when the sensor is powered up. A format set while it is already powered
+(IPU3 keeps it on while the pipeline is configured) reaches the driver's state but never the sensor, which then sends
+frames of the old size: the receiver gets one frame at most and stops.
+
+Write the mode at stream start, and the controls after it: the ov8865 mode table resets VTS and the flip bits.
+
+The cause was found and measured by EberhartLeberhart (https://github.com/EberhartLeberhart/surface-kamera-treiber,
+ov8865 only, without the control setup).
+License: GPL-2.0, as the kernel files it changes
+
+diff --git a/drivers/media/i2c/ov5693.c b/drivers/media/i2c/ov5693.c
+index d294477f9dd3..c54e9e1bbc2e 100644
+--- a/drivers/media/i2c/ov5693.c
++++ b/drivers/media/i2c/ov5693.c
+@@ -976,7 +976,13 @@ static int ov5693_s_stream(struct v4l2_subdev *sd, int enable)
+ 			return ret;
+ 
+ 		mutex_lock(&ov5693->lock);
+-		ret = __v4l2_ctrl_handler_setup(&ov5693->ctrls.handler);
++		/*
++		 * The sensor may have been powered (and programmed) before the
++		 * format was set: program the mode in use now.
++		 */
++		ret = ov5693_mode_configure(ov5693);
++		if (!ret)
++			ret = __v4l2_ctrl_handler_setup(&ov5693->ctrls.handler);
+ 		if (ret) {
+ 			mutex_unlock(&ov5693->lock);
+ 			goto err_power_down;
+diff --git a/drivers/media/i2c/ov8865.c b/drivers/media/i2c/ov8865.c
+index a8586df14f77..0989a2936a71 100644
+--- a/drivers/media/i2c/ov8865.c
++++ b/drivers/media/i2c/ov8865.c
+@@ -2618,6 +2618,23 @@ static int ov8865_s_stream(struct v4l2_subdev *subdev, int enable)
+ 	}
+ 
+ 	mutex_lock(&sensor->mutex);
++	if (enable) {
++		/*
++		 * The sensor may have been powered (and programmed) before the
++		 * format was set: program the mode in use now. This resets VTS
++		 * and the flip bits, so apply the controls again after it.
++		 */
++		ret = ov8865_mode_configure(sensor, state->mode,
++					    state->mbus_code);
++		if (!ret)
++			ret = __v4l2_ctrl_handler_setup(&sensor->ctrls.handler);
++		if (ret) {
++			mutex_unlock(&sensor->mutex);
++			pm_runtime_put(sensor->dev);
++			return ret;
++		}
++	}
++
+ 	ret = ov8865_sw_standby(sensor, !enable);
+ 	mutex_unlock(&sensor->mutex);
+ 

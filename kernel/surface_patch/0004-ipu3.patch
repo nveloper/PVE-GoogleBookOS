@@ -1,0 +1,125 @@
+IPU3 cameras (Surface Pro 4/5/6, Go 1/2/3): what the drivers need on these machines, taken from the linux-surface camera
+patch. Changed here: the IOMMU passthrough covers the IPU3 ImgU (8086:1919) only. The original also covers IPU6 and with
+it the Latitude 7320, whose cameras work with the IOMMU on. The rest of the original is for other models.
+
+Source: https://github.com/linux-surface/linux-surface, commit b9c7ea7, patches/6.18/0013-cameras.patch
+License: GPL-2.0, as the kernel files they change
+
+---- iommu: intel-ipu: use IOMMU passthrough mode for Intel IPUs
+From: zouxiaoh <xiaohong.zou@intel.com>
+
+    Intel IPU(Image Processing Unit) has its own (IO)MMU hardware,
+    The IPU driver allocates its own page table that is not mapped
+    via the DMA, and thus the Intel IOMMU driver blocks access giving
+    this error: DMAR: DRHD: handling fault status reg 3 DMAR:
+    [DMA Read] Request device [00:05.0] PASID ffffffff
+    fault addr 76406000 [fault reason 06] PTE Read access is not set
+    As IPU is not an external facing device which is not risky, so use
+    IOMMU passthrough mode for Intel IPUs.
+
+    Change-Id: I6dcccdadac308cf42e20a18e1b593381391e3e6b
+    Depends-On: Iacd67578e8c6a9b9ac73285f52b4081b72fb68a6
+    Tracked-On: #JIITL8-411
+    Signed-off-by: Bingbu Cao <bingbu.cao@intel.com>
+    Signed-off-by: zouxiaoh <xiaohong.zou@intel.com>
+    Signed-off-by: Xu Chongyang <chongyang.xu@intel.com>
+    Patchset: cameras
+
+---- media: i2c: dw9719: fix probe error on surface go 2
+From: mojyack <mojyack@gmail.com>
+
+    On surface go 2, sometimes probing dw9719 fails with "dw9719: probe of i2c-INT347A:00-VCM failed with error -121".
+    The -121(-EREMOTEIO) is came from drivers/i2c/busses/i2c-designware-common.c:575, and indicates the initialize occurs too early.
+    So just add some delay.
+    There is no exact reason for this 10000us, but 100us failed.
+
+    Patchset: cameras
+
+diff --git a/drivers/iommu/intel/iommu.c b/drivers/iommu/intel/iommu.c
+index fc87ebe20f3e..217a0bc79cde 100644
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -58,6 +58,9 @@
+ 		((pdev)->vendor == PCI_VENDOR_ID_INTEL && (pdev)->device == 0x34E4) \
+ 	)
+ 
++/* IPU3 ImgU (Skylake/Kaby Lake): walks its own page tables, which are not mapped through the DMA API */
++#define IS_IPU3_IMGU(pdev) ((pdev)->vendor == PCI_VENDOR_ID_INTEL && (pdev)->device == 0x1919)
++
+ #define IOAPIC_RANGE_START	(0xfee00000)
+ #define IOAPIC_RANGE_END	(0xfeefffff)
+ #define IOVA_START_ADDR		(0x1000)
+@@ -227,8 +230,10 @@ static int iommu_identity_mapping;
+ static int iommu_skip_te_disable;
+ static int disable_igfx_iommu;
+ static int dmar_map_ipts = 1;
++static int dmar_map_ipu = 1;
+ 
+ #define IDENTMAP_AZALIA		4
++#define IDENTMAP_IPU		8
+ #define IDENTMAP_IPTS		16
+ 
+ const struct iommu_ops intel_iommu_ops;
+@@ -2251,6 +2256,9 @@ static int device_def_domain_type(struct device *dev)
+ 		if ((iommu_identity_mapping & IDENTMAP_AZALIA) && IS_AZALIA(pdev))
+ 			return IOMMU_DOMAIN_IDENTITY;
+ 
++		if ((iommu_identity_mapping & IDENTMAP_IPU) && IS_IPU3_IMGU(pdev))
++			return IOMMU_DOMAIN_IDENTITY;
++
+ 		if ((iommu_identity_mapping & IDENTMAP_IPTS) && IS_IPTS(pdev))
+ 			return IOMMU_DOMAIN_IDENTITY;
+ 	}
+@@ -2567,6 +2575,9 @@ static int __init init_dmars(void)
+ 		iommu_set_root_entry(iommu);
+ 	}
+ 
++	if (!dmar_map_ipu)
++		iommu_identity_mapping |= IDENTMAP_IPU;
++
+ 	if (!dmar_map_ipts)
+ 		iommu_identity_mapping |= IDENTMAP_IPTS;
+ 
+@@ -5028,6 +5039,18 @@ static void quirk_iommu_igfx(struct pci_dev *dev)
+ 	disable_igfx_iommu = 1;
+ }
+ 
++static void quirk_iommu_ipu(struct pci_dev *dev)
++{
++	if (!IS_IPU3_IMGU(dev))
++		return;
++
++	if (risky_device(dev))
++		return;
++
++	pci_info(dev, "Passthrough IOMMU for integrated Intel IPU\n");
++	dmar_map_ipu = 0;
++}
++
+ static void quirk_iommu_ipts(struct pci_dev *dev)
+ {
+ 	if (!IS_IPTS(dev))
+@@ -5078,6 +5101,9 @@ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x1632, quirk_iommu_igfx);
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x163A, quirk_iommu_igfx);
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x163D, quirk_iommu_igfx);
+ 
++/* disable IPU3 ImgU dmar support */
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x1919, quirk_iommu_ipu);
++
+ /* disable IPTS dmar support */
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x9D3E, quirk_iommu_ipts);
+ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x34E4, quirk_iommu_ipts);
+diff --git a/drivers/media/i2c/dw9719.c b/drivers/media/i2c/dw9719.c
+index 032fbcb981f2..e03a1d8cdcb4 100644
+--- a/drivers/media/i2c/dw9719.c
++++ b/drivers/media/i2c/dw9719.c
+@@ -87,6 +87,9 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+ 	if (ret)
+ 		return ret;
+ 
++	/* Wait for device to be acknowledged */
++	fsleep(10000);
++
+ 	/* Jiggle SCL pin to wake up device */
+ 	cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_SHUTDOWN, &ret);
+ 	fsleep(100);
