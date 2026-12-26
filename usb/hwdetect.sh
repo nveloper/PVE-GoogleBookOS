@@ -554,8 +554,8 @@ gbos_hw_report() {
     for m in xe i915; do
       [ -d /sys/module/$m/parameters ] && { echo "== $m parameters"; for p in /sys/module/$m/parameters/*; do echo "${p##*/}=$(cat $p 2>/dev/null)"; done; }
     done
-    echo "== driver messages (wifi, graphics, camera, sensors, audio, bluetooth; first 250)"
-    dmesg | grep -iE 'iwlwifi|iwlmvm|iwlmld|\bxe [0-9a-f:.]+|\[drm|ipu[0-9]|intel-ipu|ivsc|camera|hid[_-]sensor|intel_ish|ishtp|iio|sof-audio|snd_sof|sof-firmware|soundwire|cs42l43|Bluetooth: hci|btintel|No config found|unsupported' | head -250
+    echo "== driver messages (wifi, graphics, camera, sensors, audio, bluetooth, Surface; first 300)"
+    dmesg | grep -iE 'iwlwifi|iwlmvm|iwlmld|\bxe [0-9a-f:.]+|\[drm|ipu[0-9]|intel-ipu|ivsc|camera|hid[_-]sensor|intel_ish|ishtp|iio|sof-audio|snd_sof|sof-firmware|soundwire|cs42l43|Bluetooth: hci|btintel|No config found|unsupported|mwifiex|ipts|surface|cio2|int3472|ov[0-9]{4}|dw97[0-9]{2}|pmc_core' | head -300
     gbos_report_input
     echo "== lsmod"; lsmod
   } > $L/hwdetect.txt 2>&1
