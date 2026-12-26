@@ -14,8 +14,9 @@ if grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/nul
     exit 0
 fi
 
-# A media node alone does not identify this Surface-specific sensor or pipeline.
-if ! grep -qi 'Surface' /sys/class/dmi/id/product_name 2>/dev/null || [ ! -e /dev/media0 ]; then
+# A media node alone does not identify this Surface-specific sensor or pipeline, and neither does "Surface": the Surface Pro 4/5/6, Book
+# and Go have an IPU3 with a /dev/media0 of their own.
+if ! grep -qi 'Surface Laptop.*7th Edition' /sys/class/dmi/id/product_name 2>/dev/null || [ ! -e /dev/media0 ]; then
     exit 0
 fi
 

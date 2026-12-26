@@ -492,7 +492,7 @@ gbos_hw_report() {
   {
     echo "== kernel"; uname -a
     echo "== cpu"; grep -m1 'model name' /proc/cpuinfo; for f in avx avx2 fma bmi2 sha_ni gfni avx_vnni avx512f; do grep -m1 -qw $f /proc/cpuinfo && echo "$f yes" || echo "$f NO"; done
-    echo "== dmi"; for f in sys_vendor product_name product_version bios_version board_name; do echo "$f=$(cat /sys/class/dmi/id/$f 2>/dev/null)"; done
+    echo "== dmi"; for f in sys_vendor product_name product_sku product_version bios_version board_name; do echo "$f=$(cat /sys/class/dmi/id/$f 2>/dev/null)"; done
     # Virtual machine (docs/proxmox-ve.md): the CPUID hypervisor bit, KVM nested support (/dev/kvm for the Trusty VM) and the disk buses.
     echo "== hypervisor"; grep -m1 -qw hypervisor /proc/cpuinfo && echo "guest: yes ($(dmesg | grep -m1 -o 'Hypervisor detected: .*'))" || echo "guest: no"
     grep -m1 -qwE 'vmx|svm' /proc/cpuinfo && echo "vmx/svm: yes" || echo "vmx/svm: NO (no nested KVM: TRUSTY_VM=1 / Linux Terminal cannot run)"

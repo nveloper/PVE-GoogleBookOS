@@ -1,6 +1,7 @@
 #!/bin/sh
 # Test of usb/surface/iptsd-run.sh against a fake /sys, fake /dev and fake iptsd binaries (nothing touches the machine):
 #   - the Surface touchpad's hidraw node (HID_ID ...045E:00000C9F) is found and iptsd is started on it, another HID device is ignored
+#   - the Surface Pro 5 touchscreen (1B96:001F) is started as a touchscreen with its own config, and again after its node went away
 #   - a rejecting iptsd-check-device means no start
 #   - no such touchpad: gives up (exit 0) after WAIT; without the binaries it exits at once and writes no log
 #   - the service in hook.sh is oneshot (the script exits by itself on other laptops, init must not restart it)
@@ -38,8 +39,33 @@ run $G $S GBOS_ONCE=1; rc=$?
 grep -q 'iptsd on /dev/hidraw1' $G/ran 2>/dev/null && ok "iptsd started on /dev/hidraw1 (not on the camera's hidraw0)" || bad "iptsd not started on hidraw1: $(cat $G/ran 2>&1)"
 grep -q 'iptsd exited rc=0' $G/logs/boot-1/iptsd.txt && ok "exit status of iptsd logged correctly" || bad "rc not logged: $(cat $G/logs/boot-1/iptsd.txt)"
 
+# 1b. Surface Pro 5 touchscreen (HID_ID with the IPTS driver's IDs, lower case too), with its own config and type
+S=$W/sys1b; G=$W/g1b
+mkdev $S hidraw0 0003:0000045E:000009C0 "Microsoft Surface Type Cover"
+mkdev $S hidraw1 0044:00001b96:0000001f "IPTS 1B96:001F"
+mkstick $G 0
+printf '#!/bin/sh\necho "$*" > "%s/check"\nexit 0\n' "$G" > "$G/surface/iptsd-check-device"
+printf '#!/bin/sh\necho "iptsd on $1 with $IPTSD_CONFIG_FILE" > "%s/ran"\n' "$G" > "$G/surface/iptsd"
+run $G $S GBOS_ONCE=1; rc=$?
+[ $rc = 0 ] && grep -qx "iptsd on /dev/hidraw1 with $G/surface/iptsd-surface-pro-5.conf" $G/ran 2>/dev/null && ok "Surface Pro 5: iptsd on the touchscreen with its own config (not on the Type Cover)" || bad "Surface Pro 5: rc=$rc ran=$(cat $G/ran 2>&1)"
+grep -q -- '--type touchscreen /dev/hidraw1' $G/check 2>/dev/null && ok "Surface Pro 5: checked as a touchscreen" || bad "Surface Pro 5 type: $(cat $G/check 2>&1)"
+C=$ROOT/usb/surface/iptsd-surface-pro-5.conf
+[ -s "$C" ] && grep -q '^InvertX = true' "$C" && grep -q '^Width = 25.98' "$C" && ok "Surface Pro 5 config shipped" || bad "no $C"
+
+# 1c. suspend: the node disappears, iptsd ends; when it is back iptsd starts again (without GBOS_ONCE)
+S=$W/sys1c; G=$W/g1c
+mkdev $S hidraw3 0044:00001B96:0000001F "IPTS 1B96:001F"
+mkstick $G 0
+printf '#!/bin/sh\necho run >> "%s/runs"; mv "%s/class/hidraw/hidraw3" "%s/away"\nexit 1\n' "$G" "$S" "$S" > "$G/surface/iptsd"
+env GBOS_G="$G" GBOS_SYS="$S" GBOS_DEV=/dev GBOS_SLEEP=1 sh "$R" 1 > /dev/null 2>&1 & pid=$!   # not run(): $! has to be the script itself
+i=0; while [ ! -d $S/away ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+sleep 0.3; mkdir -p $S/class/hidraw; mv $S/away $S/class/hidraw/hidraw4
+i=0; while [ "$(wc -l < $G/runs 2>/dev/null || echo 0)" -lt 2 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+kill $pid 2>/dev/null; wait $pid 2>/dev/null
+[ "$(wc -l < $G/runs)" -ge 2 ] && grep -q 'running iptsd on /dev/hidraw4' $G/logs/boot-1/iptsd.txt && ok "after suspend: iptsd restarted on the new node" || bad "not restarted: $(cat $G/logs/boot-1/iptsd.txt)"
+
 # 2. check-device rejects the node
-G=$W/g2; mkstick $G 1
+S=$W/sys1; G=$W/g2; mkstick $G 1
 run $G $S GBOS_ONCE=1; rc=$?
 [ $rc = 1 ] && [ ! -e $G/ran ] && ok "rejected by iptsd-check-device: iptsd not started" || bad "rejected case: rc=$rc ran=$(cat $G/ran 2>&1)"
 

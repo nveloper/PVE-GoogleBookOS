@@ -900,6 +900,30 @@ gbos_system_log() { # NAME
   echo "/postinstall/gbos/logs/boot-$N/$1"
 }
 
+# Sets SURFACESTART, the init lines that start the camera bridge and the Surface sleep guard on the machines they were made for.
+# Camera bridge: the Surface Laptop 7 (IPU7) and, opt-in, the Latitude 7320 (IPU6). Not every Surface: machines with an IPU3 (Pro 4/5/6,
+# Book, Go) have a /dev/media0 too, and surface-camera.sh would restart cameraserver there for nothing.
+# Sleep guard: it holds a wakelock, so the machine never suspends. Surface machines get it except the Surface Pro 5 (its product name is
+# just "Surface Pro", so it is known by its SKU; 1807 is the LTE model). SLEEP_GUARD=1 or 0 in gbos.cfg turns it on or off on any Surface.
+gbos_surface_services() {
+  _ss_id=${SYSFS:-/sys}/class/dmi/id
+  _ss_cam=0; _ss_guard=0
+  if grep -qi 'Surface Laptop.*7th Edition' "$_ss_id/product_name" 2>/dev/null; then _ss_cam=1
+  elif grep -qx 'Latitude 7320 Detachable' "$_ss_id/product_name" 2>/dev/null && [ "${CAMERA_BRIDGE:-0}" = 1 ]; then _ss_cam=1; fi
+  if grep -qi 'Surface' "$_ss_id/product_name" 2>/dev/null; then
+    case "${SLEEP_GUARD:-auto}" in
+      0|1) _ss_guard=$SLEEP_GUARD;;
+      *) grep -qxE 'Surface_Pro_(1796|1807)' "$_ss_id/product_sku" 2>/dev/null || _ss_guard=1;;
+    esac
+    log "hook: Surface ($(cat "$_ss_id/product_name" 2>/dev/null), SKU $(cat "$_ss_id/product_sku" 2>/dev/null)): camera bridge $_ss_cam, sleep guard $_ss_guard"
+  fi
+  SURFACESTART=
+  [ $_ss_cam = 0 ] || SURFACESTART="start gbos_camera"
+  [ $_ss_guard = 0 ] || SURFACESTART="${SURFACESTART:+$SURFACESTART
+    }start gbos_sleep_guard"
+  [ -n "$SURFACESTART" ] || SURFACESTART="# gbos: no DMI-approved camera bridge or Surface sleep guard"
+}
+
 if mount --bind /gbos /new/postinstall; then
   gbos_postinstall_lockdown /new/postinstall "$L" "$N"
   mkdir -p /tmp/sysinit && cp -a /new/system/etc/init/. /tmp/sysinit/
@@ -920,16 +944,7 @@ fi
   # The Trusty security VM never answers here (software KeyMint/Gatekeeper replace it) but spins one CPU core at 100%: stopped once
   # booted. TRUSTY_VM=1 in gbos.cfg keeps it running (for debugging).
   if [ "${TRUSTY_VM:-0}" = 1 ]; then TRUSTYSTOP="# gbos: Trusty VM kept (TRUSTY_VM=1)"; else TRUSTYSTOP="stop trusty_security_protected_vm_launcher"; fi
-  # The Surface sleep guard is a daemon and must not be restarted on other laptops. The Latitude camera bridge is opt-in.
-  if grep -qi 'Surface' /sys/class/dmi/id/product_name 2>/dev/null; then
-    SURFACESTART="start gbos_camera
-    start gbos_sleep_guard"
-  elif grep -qx 'Latitude 7320 Detachable' /sys/class/dmi/id/product_name 2>/dev/null &&
-       [ "${CAMERA_BRIDGE:-0}" = 1 ]; then
-    SURFACESTART="start gbos_camera"
-  else
-    SURFACESTART="# gbos: no DMI-approved camera bridge or Surface sleep guard"
-  fi
+  gbos_surface_services
   IDCRC=
   if [ "${TOUCHPAD_FLICK:-1}" != 0 ]; then
     for tp in $(gbos_touchpads); do
@@ -1240,8 +1255,9 @@ service gbos_displaydiag /system/bin/sh -c "sleep 70; ( mount -t debugfs debugfs
     seclabel u:r:shell:s0
     oneshot
 
-# Touchpad gestures on the Surface Laptop 7: iptsd (a fork) turns the touchpad's raw frames into a multitouch uinput device.
-# The script exits at once without surface/iptsd on the stick and when the machine has no such touchpad; oneshot so init does not restart it.
+# Touch on Surface machines: iptsd (a fork) turns the raw frames of the Surface Laptop 7's touchpad and of the Surface Pro 5's touchscreen
+# and pen into input devices. The script exits by itself without surface/iptsd on the stick and when the machine has no such device;
+# oneshot so init does not restart it.
 service gbos_iptsd /system/bin/sh /postinstall/gbos/surface/iptsd-run.sh $N
     user root
     group root input
@@ -1257,7 +1273,7 @@ service gbos_camera /system/bin/sh /postinstall/gbos/surface/surface-camera.sh $
     oneshot
     disabled
 
-# Surface Laptop 7 lid and sleep guard daemon
+# Surface Laptop 7 lid and sleep guard daemon (which machines run it: gbos_surface_services)
 service gbos_sleep_guard /system/bin/sh /postinstall/gbos/surface/sleep-guard.sh
     user root
     group root
