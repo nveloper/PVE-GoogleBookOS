@@ -31,8 +31,10 @@
 docker build --platform linux/amd64 -t gbos-kbuild kernel/docker   # 빌드 환경 (한 번만)
 sh kernel/fetch_kernel_sources.sh   # 커널 소스와 컴파일러 (한 번만)
 sh kernel/build_kernel.sh           # usb/out/BOOTX64.EFI 와 usb/modules/
-./build.sh                          # 이미지. Google OS를 내려받는다
+./build.sh --standard               # USB 이미지. Google OS를 내려받는다
 ```
+
+`--standard` 없이 실행하면 빌드하는 PC에 맞춘 이미지가 기본값입니다. 다른 PC에서 만들 때는 꼭 붙여야 합니다.
 
 **커널을 먼저 빌드해야 합니다.** `usb/modules/`가 없으면 `build.sh`는 배포된 커널 #68용 모듈을 받는데, 그 조합에는 SP5 드라이버가 없습니다.
 
