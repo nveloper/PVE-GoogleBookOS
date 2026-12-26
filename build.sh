@@ -210,8 +210,13 @@ have_parts() {
 }
 fetch() { # url dest sha
   mkdir -p "$(dirname "$2")"
-  curl -fL --retry 5 -C - -o "$2" "$1" || die "download failed: $1"
-  [ "$(sha "$2")" = "$3" ] || { rm -f "$2"; die "checksum mismatch for $1 (file deleted, run again)"; }
+  # Under another name until it is complete and checked: the have_* tests only look whether a file is there.
+  [ ! -f "$2" ] || mv -f "$2" "$2.part"
+  # curl waits as long as a busy server asks for (gitlab.com: an hour), so the retries have a limit, except for the 7.7 GB from Google.
+  _max=300; [ "$1" != "$GOOGLE" ] || _max=0
+  curl -fL --retry 5 --retry-max-time $_max -C - -o "$2.part" "$1" || die "download failed: $1 (run again later: finished downloads are kept)"
+  [ "$(sha "$2.part")" = "$3" ] || { rm -f "$2.part"; die "checksum mismatch for $1 (file deleted, run again)"; }
+  mv -f "$2.part" "$2"
 }
 
 for c in python3 curl tar xz; do command -v $c >/dev/null 2>&1 || die "missing '$c'"; done
@@ -244,7 +249,12 @@ if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
 else
   echo "Experimental Sensors sub-HAL: not included (set GBOS_SENSOR_BUILD_INPUTS to the prepared compact build inputs)."
 fi
-echo "Goodix fingerprint HAL: will build from the local Android image and be enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
+# GBOS_FINGERPRINT=0 ./build.sh leaves the Goodix fingerprint HAL out: it is for the Latitude 7320 only, and building it needs the docker
+# images gbos-erofs and gbos-kbuild and the volume gbos-ksrc (several GB, README.md).
+GBOS_FINGERPRINT=${GBOS_FINGERPRINT:-1}
+if [ "$GBOS_FINGERPRINT" = 1 ]; then
+  echo "Goodix fingerprint HAL: will build from the local Android image and be enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
+else echo "Goodix fingerprint HAL: off (GBOS_FINGERPRINT=0)."; fi
 # Latitude 7320 cameras (IPU6 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
 # usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it.
 GBOS_IPU6_CAMERA_BRIDGE=${GBOS_IPU6_CAMERA_BRIDGE:-1}
@@ -333,8 +343,10 @@ if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
   sh sensors/trogdor/image_payload.sh build-docker "$GBOS_SENSOR_BUILD_INPUTS" "$SENSOR_PAYLOAD" "${GBOS_SENSOR_BUILD_CLANG:-}"
 fi
 
-say "Building Goodix 27c6:6384 fingerprint HAL"
-sh fingerprint/build_image.sh lapis/parts
+if [ "$GBOS_FINGERPRINT" = 1 ]; then
+  say "Building Goodix 27c6:6384 fingerprint HAL"
+  sh fingerprint/build_image.sh lapis/parts
+else rm -f usb/gbos_fp; fi   # one from an earlier build would still be copied into the image
 
 if [ "$BUILD_TYPE" = "dualboot" ]; then
   [ -n "$TARGET_DISK" ] || die "Target disk required for dualboot. Pass --target /dev/sdX"
