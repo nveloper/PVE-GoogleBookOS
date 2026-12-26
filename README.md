@@ -90,6 +90,7 @@ bash /root/pve_create_vm.sh --vmid 212 --detach-stick
 | Document | Contents |
 |---|---|
 | [docs/proxmox-ve.md](docs/proxmox-ve.md) | PVE settings, GPU passthrough, troubleshooting (Korean) |
+| [docs/surface-pro-5.md](docs/surface-pro-5.md) | Surface Pro 5 (2017) support: status, build, remaining work (Korean) |
 | [docs/details.md](docs/details.md) | How it works, laptops, disk install, building from scratch |
 | [docs/system-update.md](docs/system-update.md) | System updates |
 | [porting.md](porting.md) | Moving to a new Google build |
