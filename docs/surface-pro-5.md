@@ -3,7 +3,7 @@
 작성: 2026-12-26. **1단계(커널, 펌웨어, 부팅 스크립트, 터치)를 구현했습니다. 실기에서 확인한 것은 아직 없습니다.**
 카메라는 커널 드라이버까지만 있고 Android 앱에서는 아직 쓸 수 없습니다.
 
-대상은 LTE가 없는 Surface Pro 5세대입니다. DMI 제품명은 그냥 `Surface Pro`이고 SKU가 `Surface_Pro_1796`(LTE는 `Surface_Pro_1807`)이므로,
+대상은 **기본형(Core m3-7Y30, RAM 4GB, LTE 없음)**입니다. DMI 제품명은 그냥 `Surface Pro`이고 SKU가 `Surface_Pro_1796`(LTE는 `Surface_Pro_1807`)이므로,
 기기 판별은 반드시 **SKU**로 해야 합니다.
 
 ## 결론
@@ -21,9 +21,10 @@
 | Wi-Fi와 IPU3 펌웨어(커밋과 sha256 고정) | `build.sh`의 `SURFACE_FW` |
 | 터치 도구 iptsd를 `build.sh`가 직접 빌드 | `tools/build_surface_tools.sh` |
 | SP5 터치스크린 인식과 설정 | `usb/surface/iptsd-run.sh`, `iptsd-surface-pro-5.conf` |
+| RAM 4GB 이하에서 압축 스왑(zram) 켬(`ZRAM`으로 변경 가능) | `usb/hook.sh`의 `gbos_zram_swap` |
 | sleep-guard를 SP5에서 실행하지 않음(`SLEEP_GUARD`로 변경 가능), Laptop 7용 카메라 서비스는 Laptop 7에서만 실행 | `usb/hook.sh`의 `gbos_surface_services` |
 
-다른 Surface에 대한 영향: Pro 4/5/6, Book, Laptop 1/2는 같은 부품의 드라이버를 함께 얻습니다. sleep-guard는 SP5 외의 Surface에서는 예전처럼 실행됩니다.
+다른 기기에 대한 영향: zram은 RAM이 4GB 이하인 모든 기기에서 켜집니다. Pro 4/5/6, Book, Laptop 1/2는 같은 부품의 드라이버를 함께 얻습니다. sleep-guard는 SP5 외의 Surface에서는 예전처럼 실행됩니다.
 
 ## 빌드
 
@@ -31,10 +32,12 @@
 docker build --platform linux/amd64 -t gbos-kbuild kernel/docker   # 빌드 환경 (한 번만)
 sh kernel/fetch_kernel_sources.sh   # 커널 소스와 컴파일러 (한 번만)
 sh kernel/build_kernel.sh           # usb/out/BOOTX64.EFI 와 usb/modules/
-./build.sh --standard               # USB 이미지. Google OS를 내려받는다
+./build.sh --looper --data-size 16  # 데이터가 USB에 저장되는 이미지 (32GB 이상 USB). Google OS를 내려받는다
 ```
 
-`--standard` 없이 실행하면 빌드하는 PC에 맞춘 이미지가 기본값입니다. 다른 PC에서 만들 때는 꼭 붙여야 합니다.
+- **4GB 기본형을 USB로 시험할 때는 `--looper`를 씁니다.** 설치용 이미지(`--standard`)의 라이브 모드는 `/data` 전체를 메모리에 두므로 4GB에서는 메모리가 부족해지기 쉽습니다.
+- `--standard`는 내장 디스크에 설치할 때 씁니다. 설치한 뒤에는 데이터가 디스크에 저장됩니다.
+- 옵션 없이 실행하면 빌드하는 PC에 맞춘 이미지가 기본값이므로, 다른 PC에서 만들 때는 둘 중 하나를 꼭 붙여야 합니다.
 
 **커널을 먼저 빌드해야 합니다.** `usb/modules/`가 없으면 `build.sh`는 배포된 커널 #68용 모듈을 받는데, 그 조합에는 SP5 드라이버가 없습니다.
 
@@ -111,8 +114,12 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 
 ## 기본형(4GB)에서의 메모리
 
-가장 낮은 구성은 m3 / 4GB / 128GB입니다. 저장소의 시험 목록에 RAM이 적힌 기기는 모두 8GB 이상이고, `usb/hook.sh`와 `usb/optimize.sh`가 zram과 스왑을 끕니다.
-4GB에서는 앱이 자주 종료될 수 있으므로, 메모리가 작을 때 zram을 켜는 조건을 추가하는 것이 좋습니다.
+저장소의 시험 목록에 RAM이 적힌 기기는 모두 8GB 이상이고, 4GB에서 이 OS가 쓸 만한지는 알려진 바가 없습니다.
+
+- `usb/hook.sh`는 Google의 메모리 관리 서비스(`mmd`: zram 24GB, 디스크 스왑 8GB)를 빼기 때문에, 원래는 스왑이 전혀 없었습니다.
+- 이제 RAM이 4GB 이하이면 부팅 초기에 RAM의 75%(약 2.9GB) 크기로 zram을 켭니다. 압축은 CPU 부담이 가장 작은 lz4이고, 디스크에는 쓰지 않습니다.
+- `gbos.cfg`의 `ZRAM`으로 바꿀 수 있습니다: `auto`(기본), `0`(끔), `10`~`200`(RAM 대비 %).
+- 로그: `hook: zram swap: ...` (`gbos/logs/boot-N/kmsg.log`).
 
 ## 확인한 것과 확인하지 못한 것
 
@@ -123,7 +130,8 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 | QEMU 부팅 | `run_isa_qemu.py` 통과(`ISA_EMU_TEST_PASS`, 19개 항목) |
 | 새 모듈 적재 | SP5용 드라이버와 i915, Wi-Fi, 블루투스 모듈이 QEMU에서 모두 적재됨. `surface_gpe`는 DMI를 SP5로 흉내 냈을 때 적재됨. **실제 하드웨어와 붙는지는 확인하지 못함** |
 | 터치 | 가상의 `1B96:001F` 장치를 QEMU에 만들어 실제 `iptsd-run.sh`와 iptsd로 시험. 두 손가락이 동시에 잡히고, 좌표가 SP5 설정대로 반전되며, 떼면 사라짐. 새 커널에서 32회 중 31회 통과. 1회는 시험 프로그램이 장치를 기다리지 않고 바로 끝났으며, 같은 조건으로 재현되지 않아 원인을 모름 |
-| 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh` 통과 |
+| zram | 새 커널로 QEMU에서 시험. 4GB에서 2,879MB가 켜지고 `switch_root` 뒤에도 유지됨. 8GB에서는 켜지지 않음. RAM을 1GB로 줄여 메모리를 채우면 zram 없이는 커널이 멈추고, 있으면 파일이 모두 온전함. **Android 위에서의 체감은 확인하지 못함** |
+| 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh`, `tools/test_zram_swap.sh` 통과 |
 | `./build.sh` 전체 | **하지 않음.** Google OS(7.7 GB)를 받아야 함. 펌웨어 단계와 iptsd 빌드는 따로 실행해 확인 |
 | 실기 | **하지 않음.** 부팅, Wi-Fi, 배터리, 버튼, 카메라 센서 인식, 절전은 실기에서만 확인할 수 있음 |
 
@@ -131,10 +139,10 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 
 | 단계 | 내용 | 실기에서 확인할 것 |
 |---|---|---|
-| 1 (구현함) | 커널 패치·설정·펌웨어, SKU로 기기 판별, sleep-guard와 카메라 서비스 분리, iptsd의 SP5 설정 | 부팅, 화면, Wi-Fi, 터치, 배터리, 버튼 |
+| 1 (구현함) | 커널 패치·설정·펌웨어, SKU로 기기 판별, sleep-guard와 카메라 서비스 분리, iptsd의 SP5 설정, 4GB용 zram | 부팅, 화면, Wi-Fi, 터치, 배터리, 버튼 |
 | 2 | 절전: S0ix 측정, 커버 동작, 절전 뒤 Wi-Fi·터치 복귀 | 절전과 깨우기 반복, 배터리 소모 |
 | 3 | 카메라: 센서 인식, 원본 프레임 수신, 브리지와 HAL 연결 | 후면 먼저, 다음 전면. 색과 방향 |
-| 4 | 자동 회전, 자동 밝기, 태블릿 모드, 4GB용 zram | 화면 방향, 화상 키보드 |
+| 4 | 자동 회전, 자동 밝기, 태블릿 모드 | 화면 방향, 화상 키보드 |
 
 각 단계의 결과는 스틱의 `gbos/logs/boot-N/` 로그로 판단합니다. 커널과 모듈은 이 저장소에서 빌드하고, 최종 이미지는 Google OS가 들어가 공유할 수 없으므로 사용자가 `./build.sh`로 만듭니다.
 

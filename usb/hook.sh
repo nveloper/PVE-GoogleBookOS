@@ -85,6 +85,32 @@ if [ "${REQUIRE_AVX:-1}" != 0 ]; then
   fi
 fi
 
+# Compressed swap in RAM for machines with 4 GB or less (base Surface Pro 5). Google's own zram setup (mmd) stays off: it wants 24 GB of
+# zram and 8 GB of swap on the disk. This is 75% of the RAM, lz4 (cheapest for a small CPU), and never touches the disk. It is set up here
+# because the kernel keeps it across switch_root, so Android's SELinux policy is not involved.
+# ZRAM in gbos.cfg: auto (default), 0 = never, 10-200 = that percentage of the RAM on any machine.
+gbos_zram_swap() {
+  _zs=${SYSFS:-/sys}/block/zram0; _zp=${PROCFS:-/proc}; _zd=${DEVFS:-/dev}/zram0
+  _zram_kb=$(awk '/^MemTotal:/ { print $2 }' "$_zp/meminfo")
+  case "${ZRAM:-auto}" in
+    0) log "hook: zram swap: off (ZRAM=0)"; return 0;;
+    [1-9][0-9]|1[0-9][0-9]|200) _zpct=$ZRAM;;
+    *) [ "${_zram_kb:-0}" -gt 0 ] && [ "$_zram_kb" -le 4718592 ] || { log "hook: zram swap: not needed ($((${_zram_kb:-0} / 1024)) MB RAM)"; return 0; }
+       _zpct=75;;
+  esac
+  [ -e "$_zs/disksize" ] || { log "hook: zram swap: FAILED (no zram0)"; return 1; }
+  [ -b "$_zd" ] || mknod -m 600 "$_zd" b $(tr ':' ' ' < "$_zs/dev") || { log "hook: zram swap: FAILED (no device node)"; return 1; }
+  echo lz4 > "$_zs/comp_algorithm" 2>/dev/null || log "hook: zram swap: lz4 refused, kernel default kept"
+  if echo "$((_zram_kb * _zpct / 100))K" > "$_zs/disksize" && mkswap "$_zd" >/dev/null && swapon "$_zd"; then
+    # RAM-backed swap: swap out idle app memory readily, and one page at a time (there is nothing to read ahead).
+    echo 100 > "$_zp/sys/vm/swappiness"; echo 0 > "$_zp/sys/vm/page-cluster"
+    log "hook: zram swap: $((_zram_kb * _zpct / 102400)) MB for $((_zram_kb / 1024)) MB RAM, $(sed 's/.*\[\(.*\)\].*/\1/' "$_zs/comp_algorithm")"
+  else
+    echo 1 > "$_zs/reset" 2>/dev/null
+    log "hook: zram swap: FAILED"; return 1
+  fi
+}
+
 # zram is a module here (=m in Google's config too); mmd_setup aborts without /sys/block/zram0.
 modprobe zram && log "hook: zram loaded" || log "hook: modprobe zram FAILED"
 
@@ -134,6 +160,7 @@ else
     echo -n /postinstall/gbos/firmware > $FWP
   fi
 fi
+gbos_zram_swap || true   # after the block above: zram may only be loadable from the stick's module tree
 
 # The HID-IIO sensor HAL runs as system and writes these attributes when activating or batching.
 # The stock ueventd rules cover an unprefixed sampling_frequency, but HID exposes the prefixed names.
@@ -933,7 +960,7 @@ fi
   rm -f /tmp/sysinit/gscd.rc   # gscd needs Google's security chip (/dev/tpm0); it only crash-loops here
   rm -f /tmp/sysinit/timberslide.rc # timberslide needs ChromeOS EC (/dev/cros_ec); crash-loops on generic PCs
   rm -f /tmp/sysinit/udsattestation.rc # udsattestation needs Titan C security chip; loops on generic PCs
-  rm -f /tmp/sysinit/mmd.rc            # disable mmd & 24GB zram/8GB disk swap on pendrive
+  rm -f /tmp/sysinit/mmd.rc            # disable mmd & 24GB zram/8GB disk swap on pendrive (small machines: gbos_zram_swap)
   # RESOLUTION in gbos.cfg: logical display size (e.g. 2400x1350) that SurfaceFlinger renders at and the
   # display hardware scales to the 1920x1080 panel, so everything looks smaller with stock density.
   case "$RESOLUTION" in [0-9]*x[0-9]*) WMSIZE=$RESOLUTION;; *) WMSIZE=reset;; esac

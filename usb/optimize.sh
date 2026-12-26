@@ -62,13 +62,16 @@ fi
 # ==============================================================================
 # 3. DISABLE SWAP (Protects storage from wear, latency spikes, and stalls)
 # ==============================================================================
-swapoff -a 2>/dev/null
-if [ -e /sys/block/zram0/reset ]; then
-    echo 1 > /sys/block/zram0/reset 2>/dev/null
+# Not when hook.sh set up zram swap for a machine with little RAM (gbos_zram_swap): that one never touches the disk.
+if ! grep -q zram0 /proc/swaps 2>/dev/null; then
+    swapoff -a 2>/dev/null
+    if [ -e /sys/block/zram0/reset ]; then
+        echo 1 > /sys/block/zram0/reset 2>/dev/null
+    fi
+    sysctl -w vm.swappiness=0 2>/dev/null
 fi
 rm -rf /data/per_boot/zram_swap /data/vendor/swap 2>/dev/null
 
-sysctl -w vm.swappiness=0 2>/dev/null
 sysctl -w vm.dirty_background_ratio=5 2>/dev/null
 sysctl -w vm.dirty_ratio=10 2>/dev/null
 sysctl -w vm.vfs_cache_pressure=100 2>/dev/null
