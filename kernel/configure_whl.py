@@ -116,9 +116,10 @@ GENERIC['SERIAL_8250_RUNTIME_UARTS'] = '4'
 # ACPI device depends on it (_DEP on MSHW0091), so without it there is no battery at all. INPUT_SOC_BUTTON_ARRAY: power and volume keys
 # (MSHW0040); SURFACE_PRO3_BUTTON is the same for the Pro 3/4. SURFACE_GPE: the lid (Type Cover) wakes the machine.
 _m('HID_IPTS', 'SURFACE_ACPI_NOTIFY', 'SURFACE_GPE', 'SURFACE_PRO3_BUTTON', 'INPUT_SOC_BUTTON_ARRAY', 'SENSORS_SURFACE_TEMP')
-# Its cameras: Intel IPU3 (CIO2 receiver 8086:9d32, ImgU 8086:1919 in staging), rear OV8865 + DW9719 focus motor, front OV5693.
+# Its cameras: Intel IPU3 (CIO2 receiver 8086:9d32, ImgU 8086:1919 in staging), rear OV8865 + DW9719 focus motor, front OV5693, infrared
+# OV7251. The infrared one is not used, but without its driver the receiver never finishes setting up and there is no camera at all.
 _y('STAGING', 'STAGING_MEDIA')
-_m('VIDEO_IPU3_CIO2', 'VIDEO_IPU3_IMGU', 'VIDEO_OV8865', 'VIDEO_OV5693', 'VIDEO_DW9719')
+_m('VIDEO_IPU3_CIO2', 'VIDEO_IPU3_IMGU', 'VIDEO_OV8865', 'VIDEO_OV5693', 'VIDEO_OV7251', 'VIDEO_DW9719')
 # Intel Volume Management Device: with VMD on (many 11th gen+ laptops, no BIOS switch) the NVMe sits behind a VMD domain and is invisible
 # to the installer until this root-port driver is in the kernel (HP 14s-dq2509TU, Core i3-1115G4, 8086:9a0b).
 _y('VMD')
@@ -175,7 +176,8 @@ _m('SND_SOC_SOF_PCI', 'SND_SOC_SOF_ACPI', 'SND_SOC_SOF_INTEL_COMMON', 'SND_SOC_S
 REQUIRED = ['DRM_I915', 'TRIM_UNUSED_KSYMS', 'MODULE_SIG_PROTECT', 'ANDROID_BINDER_IPC', 'BLK_DEV_NVME',
             'KSU', 'VMD', 'IPU_BRIDGE', 'VIDEO_INTEL_IPU6', 'VIDEO_OV5675', 'VIDEO_OV8856', 'VIDEO_DW9714',
             'INTEL_SKL_INT3472', 'GPIO_TPS68470', 'REGULATOR_TPS68470', 'COMMON_CLK_TPS68470',
-            'HID_IPTS', 'SURFACE_ACPI_NOTIFY', 'INPUT_SOC_BUTTON_ARRAY', 'INTEL_PMC_CORE', 'VIDEO_IPU3_CIO2', 'VIDEO_OV8865', 'VIDEO_OV5693']
+            'HID_IPTS', 'SURFACE_ACPI_NOTIFY', 'INPUT_SOC_BUTTON_ARRAY', 'INTEL_PMC_CORE', 'VIDEO_IPU3_CIO2', 'VIDEO_OV8865', 'VIDEO_OV5693',
+            'VIDEO_OV7251', 'VIDEO_DW9719']
 
 
 def parse(text):

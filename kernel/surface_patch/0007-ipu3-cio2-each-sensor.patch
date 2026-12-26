@@ -1,0 +1,30 @@
+Surface Pro 5: use each IPU3 camera as soon as its own sensor works.
+
+ipu3-cio2 created the sensors' media links and the /dev/v4l-subdev* nodes only when every sensor (and focus motor) that the firmware
+lists had been found. The Surface Pro 5 lists three cameras; if the infrared one (OV7251) has no driver or fails, the other two cannot
+be used either. This does it for each sensor when it appears, as the IPU6 driver does (isys_notifier_bound). The .complete() step stays:
+it skips what exists and adds the focus motor's node.
+
+--- a/drivers/media/pci/intel/ipu3/ipu3-cio2.c
++++ b/drivers/media/pci/intel/ipu3/ipu3-cio2.c
+@@ -1380,7 +1380,19 @@
+ 	q->sensor = sd;
+ 	q->csi_rx_base = cio2->base + CIO2_REG_PIPE_BASE(q->csi2.port);
+ 
+-	return 0;
++	/*
++	 * Make this camera usable now. .complete() comes only once every
++	 * sensor and lens the firmware lists has a driver and works, so one
++	 * that fails would take the others with it.
++	 */
++	ret = v4l2_create_fwnode_links_to_pad(sd, &q->subdev_pads[CIO2_PAD_SINK],
++					      0);
++	if (!ret)
++		ret = v4l2_device_register_subdev_nodes(&cio2->v4l2_dev);
++	if (ret)
++		q->sensor = NULL;
++
++	return ret;
+ }
+ 
+ /* The .unbind callback */
