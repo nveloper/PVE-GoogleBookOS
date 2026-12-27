@@ -75,6 +75,7 @@ runenable "stick without the files (old stick)" 0 0 0 0
 : > $G/patched/libgbm.amdgpu.so; : > $G/patched/vulkan.swiftshader.so; : > $G/patched/libminigbm_gralloc.amdgpu.so
 runenable "all files, originals match" 1 1 1 1
 FAKE_VK_SHA=deadbeef; runenable "unknown vulkan.intel.so (new Google build)" 1 1 0 0; unset FAKE_VK_SHA
+FAKE_VK_SHA=1fd3a1230c4bbd3815d958d305548b7dd2d74f6ad84e7dfa6f96819352dfa5b3; runenable "vulkan.intel.so of build 17068098 (second listed)" 1 1 1 1; unset FAKE_VK_SHA
 FAKE_GRALLOC_SHA=deadbeef; runenable "unknown libminigbm_gralloc.so" 0 1 1 0; unset FAKE_GRALLOC_SHA
 FAKE_LIBGBM_SHA=deadbeef; runenable "unknown libgbm.so (not essential)" 1 0 1 1; unset FAKE_LIBGBM_SHA
 rm $G/patched/vulkan.swiftshader.so
@@ -82,10 +83,13 @@ runenable "no SwiftShader HAL on the stick" 1 1 0 0
 : > $G/patched/vulkan.swiftshader.so; MOUNT_RC=1; runenable "bind fails" 1 1 1 0; unset MOUNT_RC
 
 # RADV: used when it is on the stick and amdgpu is bound; GPU_VULKAN forces either; falls back to SwiftShader when RADV cannot be bound
-radvmount() { for k in radv venus swiftshader; do grep -q "vulkan.$k.so" "$T/mounts" 2>/dev/null && { echo $k; return; }; done; echo none; }
+radvmount() { for k in radv venus hasvk swiftshader; do grep -q "vulkan.$k.so" "$T/mounts" 2>/dev/null && { echo $k; return; }; done; echo none; }
 rv() { # name expected GPU_VULKAN
   n=$((n+1)); runenable_quiet; r=$(radvmount)
   if [ "$r" = "$2" ]; then echo "ok   vulkan: $1 -> $r"; else echo "FAIL vulkan: $1: wanted $2, got $r"; cat "$T/log"; fails=$((fails+1)); fi
+  # GPU_VK must name the driver that was actually bound (empty when none was): it decides ro.gbos.software_rendering
+  n=$((n+1)); want=$2; [ "$want" = none ] && want=
+  if [ "$GPU_VK" = "$want" ]; then echo "ok   vulkan: $1 -> GPU_VK='$GPU_VK'"; else echo "FAIL vulkan: $1: GPU_VK='$GPU_VK', wanted '$want'"; fails=$((fails+1)); fi
 }
 runenable_quiet() { rm -f "$T/log" "$T/mounts"; GPU_SW=1; gbos_gpu_enable; }
 mk "card0:amdgpu" "$AMD"; SYSFS=$T/sys; : > $G/patched/vulkan.swiftshader.so
@@ -107,27 +111,48 @@ DMESG=$T/dmesg2d; rv "virtio-gpu 2D + Venus on the stick" swiftshader
 GPU_VULKAN=venus; rv "forced Venus" venus; unset GPU_VULKAN
 DMESG=$T/dmesg3d; GPU_VULKAN=swiftshader; rv "virtio-gpu 3D, forced SwiftShader" swiftshader; unset GPU_VULKAN DMESG
 rm -f $G/patched/vulkan.venus.so; rm -rf $T/sys/bus/virtio
+
+# hasvk (Mesa, Intel Gen 7.5/8): used when it is on the stick and i915 drives a pre-Gen 9 GPU; GPU_VK tells the CPU-power step who draws
+gv() { # name expected-GPU_VK
+  n=$((n+1)); if [ "${GPU_VK:-none}" = "$2" ]; then echo "ok   GPU_VK: $1 -> $GPU_VK"; else echo "FAIL GPU_VK: $1: wanted $2, got $GPU_VK"; fails=$((fails+1)); fi; }
+mk "card0:i915" "$INTEL_HSW"; SYSFS=$T/sys
+rv "Haswell, no hasvk on the stick" swiftshader; gv "Haswell, SwiftShader" swiftshader
+: > $G/patched/vulkan.hasvk.so
+rv "Haswell + hasvk on the stick" hasvk; gv "Haswell, hasvk" hasvk
+mk "card0:i915" "$INTEL_BDW"; SYSFS=$T/sys; rv "Broadwell + hasvk on the stick" hasvk
+mk "card0:simpledrm" "$INTEL_BDW"; SYSFS=$T/sys; rv "Broadwell, i915 not bound: hasvk needs i915" swiftshader
+mk "card0:i915" "$INTEL"; SYSFS=$T/sys; rv "Gen 9+ Intel forced into software mode, hasvk present" swiftshader
+GPU_VULKAN=hasvk; rv "forced hasvk" hasvk; unset GPU_VULKAN
+mk "card0:i915" "$INTEL_HSW"; SYSFS=$T/sys; GPU_VULKAN=swiftshader; rv "Haswell, forced SwiftShader" swiftshader; unset GPU_VULKAN
+mk "card0:amdgpu" "$AMD"; SYSFS=$T/sys; rv "amdgpu with RADV and hasvk on the stick" radv; gv "amdgpu, RADV" radv
+mk "card0:i915" "$INTEL_HSW"; SYSFS=$T/sys; FAKE_VK_SHA=deadbeef; rv "Haswell, unknown vulkan.intel.so" none; gv "nothing bound" none; unset FAKE_VK_SHA
+rm $G/patched/vulkan.hasvk.so
+# the CPU-power line after the block: performance for software rendering, not when hasvk draws
+sed -n '/^CPUPERF=0$/,/^if .*CPUPERF=1; fi$/p' "$HOOK" > "$T/cpuperf.sh"
+cp() { n=$((n+1)); ( GPU_SW=$2; GPU_VK=$3; CPU_PERFORMANCE=0; . "$T/cpuperf.sh"; [ "$CPUPERF" = "$4" ] ) && echo "ok   CPU power: $1 -> $4" || { echo "FAIL CPU power: $1"; fails=$((fails+1)); }; }
+[ -s "$T/cpuperf.sh" ] || { echo "FAIL: CPUPERF lines not found in hook.sh"; fails=$((fails+1)); }
+cp "SwiftShader" 1 swiftshader 1; cp "hasvk" 1 hasvk 0; cp "RADV (unchanged)" 1 radv 1; cp "Intel Gen 9+" 0 "" 0
 # vendor build.prop rewrite: in software-GPU mode Google's enable_color_pipeline=true must become false (drm_hwcomposer rejects every amdgpu plane otherwise)
 sed -n '/^DROP=/,/^} > \/tmp\/vendor.build.prop/p' "$HOOK" | sed "s#/new/vendor/build.prop#$T/vendor.build.prop#g; s#/tmp/vendor.build.prop#$T/out.prop#g; s#^} > .*#}#" > "$T/prop.sh"
 bp() { # name GPU_SW expected(enable_color_pipeline in the result)
   n=$((n+1)); printf 'vendor.hwc.drm.enable_color_pipeline=true\nvendor.hwc.use_log_gamma_lut=true\nro.sf.lcd_density=260\n' > "$T/vendor.build.prop"; rm -f "$T/out.prop"
-  ( GPU_SW=$2; DENSITY=; DEVICE_MODEL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+  ( GPU_SW=$2; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
   r=$(grep '^vendor.hwc.drm.enable_color_pipeline=' "$T/out.prop" | tr '\n' ' ')
   if [ "$r" = "vendor.hwc.drm.enable_color_pipeline=$3 " ]; then echo "ok   build.prop: $1 -> color_pipeline=$3"; else echo "FAIL build.prop: $1: got '$r'"; cat "$T/out.prop"; fails=$((fails+1)); fi
 }
 bp "software GPU mode (AMD)" 1 false
 n=$((n+1)); printf 'ro.hwui.use_vulkan=true\nvendor.hwc.drm.enable_color_pipeline=true\n' > "$T/vendor.build.prop"
-( GPU_SW=1; DENSITY=; DEVICE_MODEL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+( GPU_SW=1; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
 if [ "$(grep -c '^ro.hwui.use_vulkan=' "$T/out.prop")" = 1 ] && grep -q '^ro.hwui.use_vulkan=false$' "$T/out.prop"; then echo "ok   build.prop: software GPU mode -> ro.hwui.use_vulkan=false (once)"; else echo "FAIL build.prop hwui"; cat "$T/out.prop"; fails=$((fails+1)); fi
-n=$((n+1)); printf 'ro.hwui.use_vulkan=true\n' > "$T/vendor.build.prop"; ( GPU_SW=0; DENSITY=; DEVICE_MODEL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+n=$((n+1)); printf 'ro.hwui.use_vulkan=true\n' > "$T/vendor.build.prop"; ( GPU_SW=0; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
 if grep -q '^ro.hwui.use_vulkan=true$' "$T/out.prop"; then echo "ok   build.prop: Intel keeps ro.hwui.use_vulkan=true"; else echo "FAIL build.prop hwui Intel"; fails=$((fails+1)); fi
-n=$((n+1)); ( GPU_SW=1; DENSITY=; DEVICE_MODEL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+n=$((n+1)); ( GPU_SW=1; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
 if grep -q '^ro.surface_flinger.default_composition_pixel_format=2$' "$T/out.prop" && grep -q '^vendor.hwc.drm.use_overlay_planes=0$' "$T/out.prop"; then
   echo "ok   build.prop: software GPU mode -> default_composition_pixel_format=2 and use_overlay_planes=0"
 else
   echo "FAIL build.prop pixel_format / overlay_planes"; cat "$T/out.prop"; fails=$((fails+1))
 fi
-n=$((n+1)); ( GPU_SW=0; DENSITY=; DEVICE_MODEL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+n=$((n+1)); ( GPU_SW=0; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
 if ! grep -q '^ro.surface_flinger.default_composition_pixel_format=' "$T/out.prop"; then
   echo "ok   build.prop: Intel stock -> no forced default_composition_pixel_format"
 else
@@ -146,4 +171,16 @@ xb() { # name bound(0/1) VIRTIO_XBGR expected
 xb "virtio_gpu bound" 1 1 1
 xb "VIRTIO_XBGR=0" 1 0 N
 xb "virtio_gpu not bound (real GPU)" 0 1 N
+
+# issue 53: ro.gbos.software_rendering (optimize.sh zeroes the animation scales) only when the CPU renders, not with RADV
+sr() { # name GPU_SW GPU_VK expected-count
+  n=$((n+1)); printf 'ro.sf.lcd_density=260\n' > "$T/vendor.build.prop"
+  ( GPU_SW=$2; GPU_VK=$3; DENSITY=; DEVICE_MODEL=; DEVICE_SERIAL=; . "$T/prop.sh" > "$T/out.prop" ) 2>/dev/null
+  c=$(grep -c '^ro.gbos.software_rendering=1$' "$T/out.prop")
+  if [ "$c" = "$4" ]; then echo "ok   build.prop: $1 -> software_rendering lines=$c"; else echo "FAIL build.prop: $1: software_rendering lines=$c, wanted $4"; fails=$((fails+1)); fi
+}
+sr "AMD + SwiftShader (CPU renders)" 1 swiftshader 1
+sr "AMD + RADV (GPU renders)" 1 radv 0
+sr "VM + Venus (host GPU renders)" 1 venus 0
+sr "Intel" 0 "" 0
 [ $fails = 0 ] && echo "GPU_SELECT_TEST_PASS ($n checks)" || { echo "$fails FAILED"; exit 1; }

@@ -1,37 +1,102 @@
 #!/system/bin/sh
 # GBOS System, Performance, RAM and CPU Optimization
 # Configured for PC hardware running gbOS86
+#   optimize.sh               gbos_optimize (gbos.rc), once after boot_completed
+#   optimize.sh cpu MODE      only gbos_cpu_power MODE (gbos.rc runs "cpu balanced" at boot_completed)
+#   optimize.sh touchpad      only gbos_touchpad_defaults (gbos.rc, when user 10's storage is unlocked)
+
+# --- cpu power (tested by tools/test_power.sh) ---
+# hook.sh puts every CPU at governor/EPP "performance" while Android boots, and gbos.rc kept the first four CPUs there for the
+# whole session: intel_pstate's "performance" policy raises the HWP minimum to the maximum (battery, heat). Ported from
+# itakosu55/gbos-x86-dynabook cba560b (confirmed on their hardware). At boot_completed Google's powertool sets its own default
+# (governor powersave + EPP balance_performance) and the power HAL changes it later.
+#   balanced     gbos.rc, at boot_completed, before powertool (system rc actions run before vendor ones), so powertool has the last
+#                word as on Google's own machines. Undoes only the boot-time "performance": EPP drivers (intel_pstate,
+#                amd-pstate-epp) get governor powersave + EPP balance_performance; the others (acpi-cpufreq, intel_cpufreq,
+#                passive amd-pstate) get schedutil (or ondemand), because "powersave" pins them at their lowest frequency.
+#   guard        after powertool, hardware GPU: only that last case, in case powertool picked "powersave" on such a driver.
+#   performance  after powertool: software rendering (the CPU draws every frame) or CPU_PERFORMANCE=1 in gbos.cfg
+#                (hook.sh sets ro.gbos.cpu_performance=1 for both).
+# Writes one summary line to the kernel log (kmsg.log). CPUFREQ= and KMSG= are only for tests.
+gbos_cpu_power() {
+    _n=0; _all=
+    for _p in "${CPUFREQ:-/sys/devices/system/cpu/cpufreq}"/policy*; do
+        [ -f "$_p/scaling_governor" ] || continue
+        _n=$((_n + 1))
+        _gov=$(cat "$_p/scaling_governor" 2>/dev/null)
+        if [ "$1" = performance ]; then
+            echo performance > "$_p/scaling_governor" 2>/dev/null
+            [ -f "$_p/energy_performance_preference" ] && echo performance > "$_p/energy_performance_preference" 2>/dev/null
+        elif [ -f "$_p/energy_performance_preference" ]; then
+            if [ "$1" = balanced ]; then
+                # The governor first: intel_pstate refuses any other EPP (EBUSY) while the policy is "performance".
+                [ "$_gov" = performance ] && echo powersave > "$_p/scaling_governor" 2>/dev/null
+                [ "$(cat "$_p/energy_performance_preference" 2>/dev/null)" = performance ] \
+                    && echo balance_performance > "$_p/energy_performance_preference" 2>/dev/null
+            fi
+        else
+            case "$1:$_gov" in
+                balanced:performance|balanced:powersave|guard:powersave)
+                    for _g in schedutil ondemand; do
+                        grep -qw "$_g" "$_p/scaling_available_governors" 2>/dev/null \
+                            && { echo "$_g" > "$_p/scaling_governor" 2>/dev/null; break; }
+                    done;;
+            esac
+        fi
+        _epp=-; [ -f "$_p/energy_performance_preference" ] && _epp=$(cat "$_p/energy_performance_preference" 2>/dev/null)
+        _all="$_all
+$(cat "$_p/scaling_driver" 2>/dev/null) $(cat "$_p/scaling_governor" 2>/dev/null)/$_epp"
+    done
+    # One "driver governor/EPP" per distinct setting (all policies alike: one), e.g. "intel_pstate powersave/balance_performance".
+    _all=$(echo "$_all" | sed '/^$/d' | sort -u | tr '\n' ',' | sed 's/,$//; s/,/, /g')
+    echo "gbos-cpu: $1: $_n cpufreq policies: ${_all:-none}" > "${KMSG:-/dev/kmsg}" 2>/dev/null
+}
+# --- end cpu power ---
+# --- touchpad defaults (tested by tools/test_touchpad_defaults.sh) ---
+# Two touchpad settings Android leaves off are what laptop users expect: tap dragging (tap, then tap and hold to drag) and a
+# click in the bottom-right corner as a right click. Turned on for every user, only while the setting was never set ("null"),
+# so a choice made in Settings > Touchpad always stays. Idea from Project Churro (features/touchpad-generic); our own code.
+# TOUCHPAD_DEFAULTS=0 in gbos.cfg (hook.sh: ro.gbos.touchpad_defaults=0) leaves Google's defaults. KMSG= is only for tests.
+gbos_touchpad_defaults() {
+    [ "$(getprop ro.gbos.touchpad_defaults)" = 0 ] && return 0
+    _set=
+    for _u in $(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9]*\):.*/\1/p'); do
+        for _k in touchpad_tap_dragging touchpad_right_click_zone; do
+            [ "$(settings get --user "$_u" system "$_k" 2>/dev/null)" = null ] || continue
+            settings put --user "$_u" system "$_k" 1 2>/dev/null && _set="$_set $_u:$_k"
+        done
+    done
+    echo "gbos-touchpad: defaults set:${_set:- none (already set)}" > "${KMSG:-/dev/kmsg}" 2>/dev/null
+}
+# --- end touchpad defaults ---
+if [ "$1" = touchpad ]; then
+    gbos_touchpad_defaults
+    exit 0
+fi
+if [ "$1" = cpu ]; then
+    gbos_cpu_power "${2:-balanced}"
+    exit 0
+fi
 
 sleep 4
 
+# CPU governor/EPP: see gbos_cpu_power above. powertool's boot-time exec sets vendor.powertool.init=1 when it is done; wait for it
+# (at most 15 s more) so that this is applied after it, not overwritten by it.
+_w=0
+while [ "$(getprop vendor.powertool.init)" != 1 ] && [ $_w -lt 15 ]; do sleep 1; _w=$((_w + 1)); done
+if [ "$(getprop ro.gbos.cpu_performance)" = 1 ]; then
+    gbos_cpu_power performance
+else
+    gbos_cpu_power guard
+fi
+gbos_touchpad_defaults
+
 # ==============================================================================
-# 1. HARDWARE & CPU PERFORMANCE
+# 1. LOGGING
 # ==============================================================================
-# Set CPU governor to maximum performance to prevent throttling on software rendering
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    echo performance > "$g" 2>/dev/null
-done
-for g in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-    echo performance > "$g" 2>/dev/null
-done
-
-# Disable USB autosuspend on mice/keyboards so there is no wake latency
-for d in /sys/bus/usb/devices/*/power/control; do
-    echo on > "$d" 2>/dev/null
-done
-
-# Ensure all cpusets are valid for the actual online CPU count (e.g. 0-3 on a 4-thread CPU)
-# Google's powerhint assumes 8 cores (4-7) which fails with EINVAL and starves background tasks
-NUM_CPUS=$(nproc 2>/dev/null || echo 4)
-VALID_CPUS="0-$((NUM_CPUS - 1))"
-for cs in /dev/cpuset/*/cpus /dev/cpuset/cpus; do
-    echo "$VALID_CPUS" > "$cs" 2>/dev/null
-done
-setprop vendor.sys_tuner.disable_cpuset_config true
-
-# Stop OEM proprietary touchpad inhibitor if it is spinning in a 1-second busy loop
-stop touchpad-inhibitor 2>/dev/null
-
+# Left out on purpose (2026-11-25, first time this script is shipped; it had never run on hardware): forcing the
+# performance governor/EPP on every machine (battery, heat; now only in software rendering, gbos_cpu_power above), USB autosuspend off, rewriting every cpuset to all CPUs, and
+# "stop touchpad-inhibitor" (hook.sh: it must keep running, it inhibits the touchpad when the keyboard is folded).
 # Suppress drmhwc 60 FPS gamma log spam that causes SurfaceFlinger frame pacing jitter
 setprop log.tag.drmhwc WARN
 setprop persist.log.tag.drmhwc WARN
@@ -60,24 +125,15 @@ elif [ "$(getprop persist.gbos.anim_restored)" != 1 ]; then
 fi
 
 # ==============================================================================
-# 3. DISABLE SWAP (Protects storage from wear, latency spikes, and stalls)
+# 3. SWAP: left alone. Google's zram swap and vm sysctls stay; turning zram off would mean more lmkd kills on 8 GB.
 # ==============================================================================
-swapoff -a 2>/dev/null
-if [ -e /sys/block/zram0/reset ]; then
-    echo 1 > /sys/block/zram0/reset 2>/dev/null
-fi
-rm -rf /data/per_boot/zram_swap /data/vendor/swap 2>/dev/null
-
-sysctl -w vm.swappiness=0 2>/dev/null
-sysctl -w vm.dirty_background_ratio=5 2>/dev/null
-sysctl -w vm.dirty_ratio=10 2>/dev/null
-sysctl -w vm.vfs_cache_pressure=100 2>/dev/null
 
 # ==============================================================================
 # 4. OPTIMIZE HEADLESS USER 0 (Frees 2.5 - 3.0 GB of RAM)
 # User 0 is headless (system only); User 10 is the interactive human user.
 # Disable duplicate client apps & Google services in User 0 ONLY.
 # User 10 remains 100% untouched so the user can run all apps normally.
+# NOT TalkBack: gbos_talkback (ACCESSIBILITY=talkback) turns it on in user 0 too.
 # NOT com.android.vending: Play Store in user 10 binds its MultiUserCoordinatorService in user 0 before every download, and with
 # the user-0 copy disabled every update and "system services" update stayed "Pending" (HANDOFF.md 2026-11-17).
 # ==============================================================================
@@ -94,7 +150,6 @@ com.google.android.retaildemo
 com.google.android.federatedcompute
 com.google.android.ondevicepersonalization.services
 com.google.android.aicore
-com.google.android.marvin.talkback
 com.google.android.googlequicksearchbox
 com.android.chrome
 "

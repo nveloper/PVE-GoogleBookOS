@@ -20,7 +20,15 @@ gbos_configure_boot_debug
 [ -z "$GBOS_LOGCAT_START" ] && [ -z "$GBOS_DEBUG_DIAGNOSTIC_START" ] && [ -z "$GBOS_DRM_DEBUG_STOP" ]
 DEBUG_LOGS=1
 gbos_configure_boot_debug
-[ "$GBOS_LOGCAT_START" = '    start gbos_logcat' ]
+[ "$GBOS_LOGCAT_START" = '    start gbos_logcat
+    start gbos_logcat_boot' ]
+[ "$GBOS_LOGCAT_FILTER" = ' pixel-thermal:W keystore2:F' ]
+LOGCAT_FULL=1
+gbos_configure_boot_debug
+[ -z "$GBOS_LOGCAT_FILTER" ]
+unset LOGCAT_FULL
+grep -q '^service gbos_logcat_boot /system/bin/timeout 600 /system/bin/logcat .*-f /postinstall/gbos/logs/boot-\$N/logcat-boot.txt\$GBOS_LOGCAT_FILTER$' "$HOOK"
+grep -q '^service gbos_logcat /system/bin/logcat .*/logcat.txt\$GBOS_LOGCAT_FILTER$' "$HOOK"
 case "$GBOS_DEBUG_DIAGNOSTIC_START" in
   *'start gbos_audiodiag'*'start gbos_displaydiag'*'start gbos_aidiag'*) ;;
   *) echo "DEBUG_LOGS did not enable the expected diagnostics" >&2; exit 1;;
@@ -215,6 +223,8 @@ GBOS_MODALIAS="$TMP/modules.alias"; : > "$GBOS_MODALIAS"
 GBOS_PROC_MODULES="$TMP/proc_modules"
 gbos_load_opmodes() { :; }
 gbos_preload_phy() { :; }   # #62's r8169 PHY preload: not under test here
+gbos_preload_qcom_wifi() { :; }
+gbos_load_tps68470_children() { :; }; gbos_modcache_load() { :; }   # tested below
 mdev() { :; }
 log() { :; }
 sleep() { echo s >> "$TMP/sleeps"; }
@@ -232,7 +242,56 @@ cp_case() {
 cp_case "5 3 0" 3 2      # settles: no sleep after the empty pass
 cp_case "0" 1 0          # nothing to load (the hook's second run): no sleep at all
 cp_case "1 1 1 1 1" 4 4  # still loading: capped at 4 passes, each followed by the settle
-unset -f sleep gbos_coldplug_pass gbos_preload_phy mdev gbos_settle_devices
+unset -f sleep gbos_coldplug_pass gbos_preload_phy gbos_preload_qcom_wifi mdev gbos_settle_devices gbos_load_tps68470_children gbos_modcache_load
+
+# Qualcomm Wi-Fi preload (ath11k_pci/ath12k): qrtr + qrtr_mhi + michael_mic loaded before coldplug only when PCI 0x17cb class 0x0280* exists.
+sed -n '/^gbos_preload_qcom_wifi() {/,/^}/p' "$ROOT/usb/hwdetect.sh" > "$TMP/qcom_wifi.sh"
+sed -n '/^gbos_preload_usb_net() {/,/^}/p' "$ROOT/usb/hwdetect.sh" >> "$TMP/qcom_wifi.sh"
+. "$TMP/qcom_wifi.sh"
+Q="$TMP/qcomsys/bus/pci/devices/0000:71:00.0"
+command mkdir -p "$Q"
+echo 0x8086 > "$Q/vendor"; echo 0x028000 > "$Q/class"
+: > "$TMP/qcom_mods"; : > "$TMP/qcom_proc"
+modprobe() { [ "$1" = -q ] && shift; echo "$1" >> "$TMP/qcom_mods"; }
+GBOS_SYSFS_ROOT="$TMP/qcomsys" GBOS_PROC_MODULES="$TMP/qcom_proc" gbos_preload_qcom_wifi
+[ ! -s "$TMP/qcom_mods" ] || { echo "qcom_wifi: loaded modules on non-Qualcomm PCI device" >&2; exit 1; }
+echo 0x17cb > "$Q/vendor"
+GBOS_SYSFS_ROOT="$TMP/qcomsys" GBOS_PROC_MODULES="$TMP/qcom_proc" gbos_preload_qcom_wifi
+[ "$(tr '\n' ' ' < "$TMP/qcom_mods")" = "qrtr qrtr_mhi michael_mic " ] || { echo "qcom_wifi: expected qrtr + qrtr_mhi + michael_mic, got $(cat "$TMP/qcom_mods")" >&2; exit 1; }
+echo "qrtr 53248 0 - Live 0x0" > "$TMP/qcom_proc"; : > "$TMP/qcom_mods"
+GBOS_SYSFS_ROOT="$TMP/qcomsys" GBOS_PROC_MODULES="$TMP/qcom_proc" gbos_preload_qcom_wifi
+[ "$(tr '\n' ' ' < "$TMP/qcom_mods")" = "qrtr_mhi michael_mic " ] || { echo "qcom_wifi: reloaded already-present qrtr" >&2; exit 1; }
+: > "$TMP/qcom_mods"; : > "$TMP/qcom_proc"
+GBOS_PROC_MODULES="$TMP/qcom_proc" gbos_preload_usb_net
+[ "$(tr '\n' ' ' < "$TMP/qcom_mods")" = "cdc_ether cdc_ncm rndis_host " ] || { echo "usb_net: expected cdc_ether + cdc_ncm + rndis_host, got $(cat "$TMP/qcom_mods")" >&2; exit 1; }
+unset -f modprobe
+
+sed -n '/^gbos_coldplug() {/,/^}/p' "$ROOT/usb/hwdetect.sh" | grep -q 'gbos_load_tps68470_children && gbos_modcache_load' \
+  || { echo "coldplug: the cached driver list must load (after the PMIC children) before pass 1" >&2; exit 1; }
+grep -q 'if gbos_coldplug; then gbos_preload_usb_net; gbos_wait_devices \${1:-15}; gbos_modcache_save; fi' "$ROOT/usb/hwdetect.sh" \
+  || { echo "hwdetect: the driver list must be saved after the devices settled" >&2; exit 1; }
+
+# Driver list cache: used only with a matching key, loads in one modprobe, saved in load order, rewritten only on change.
+sed -n '/^gbos_modcache_key() {/,/^gbos_modcache_save() {/p' "$ROOT/usb/hwdetect.sh" > "$TMP/mc.sh"
+sed -n '/^gbos_modcache_save() {/,/^}/p' "$ROOT/usb/hwdetect.sh" | tail -n +2 >> "$TMP/mc.sh"
+MC="$TMP/mc"; command mkdir -p "$MC/dmi"; echo "Dell Inc." > "$MC/dmi/sys_vendor"; echo "Latitude 7320 Detachable" > "$MC/dmi/product_name"; echo 0A45 > "$MC/dmi/product_sku"
+echo "intel_hid: kernel/x.ko" > "$MC/modules.dep"
+printf 'snd_sof 1 0\nintel_hid 1 0\nwmi 1 0\n' > "$MC/proc_modules"   # newest first, as in /proc/modules
+mc_run() { ( set +e; G=$MC; GBOS_MODCACHE="$MC/cache.txt"; GBOS_DMI_DIR="$MC/dmi"; GBOS_MODDEP="$MC/modules.dep"; GBOS_PROC_MODULES="$MC/proc_modules"
+  modprobe() { echo "modprobe $*" >> "$MC/calls"; }; log() { echo "LOG $*" >> "$MC/calls"; }
+  . "$TMP/mc.sh"; "$@" ); }
+: > "$MC/calls"; mc_run gbos_modcache_load; [ ! -s "$MC/calls" ] || { echo "cache: no file must mean no action" >&2; exit 1; }
+mc_run gbos_modcache_save
+[ "$(tail -n +2 "$MC/cache.txt" | tr '\n' ' ')" = "wmi intel_hid snd_sof " ] || { echo "cache: must be saved in load order: $(cat "$MC/cache.txt")" >&2; exit 1; }
+head -1 "$MC/cache.txt" | grep -q 'Latitude_7320_Detachable' || { echo "cache: key must name the machine" >&2; exit 1; }
+: > "$MC/calls"; mc_run gbos_modcache_load
+grep -qx 'modprobe -a -q -b wmi intel_hid snd_sof' "$MC/calls" || { echo "cache: one modprobe with the list expected: $(cat "$MC/calls")" >&2; exit 1; }
+touch -d '2001-01-01' "$MC/cache.txt"; mc_run gbos_modcache_save; [ "$(date -r "$MC/cache.txt" +%Y)" = 2001 ] || { echo "cache: unchanged list must not be rewritten" >&2; exit 1; }
+echo "Latitude 5300" > "$MC/dmi/product_name"; : > "$MC/calls"; mc_run gbos_modcache_load
+if grep -q '^modprobe' "$MC/calls"; then echo "cache: another machine's list must not load" >&2; exit 1; fi
+echo "Latitude 7320 Detachable" > "$MC/dmi/product_name"; echo "changed" >> "$MC/modules.dep"; : > "$MC/calls"; mc_run gbos_modcache_load
+if grep -q '^modprobe' "$MC/calls"; then echo "cache: a list for another module tree must not load" >&2; exit 1; fi
+: > "$MC/calls"; ( MODULE_CACHE=0; mc_run gbos_modcache_load ); if grep -q '^modprobe' "$MC/calls"; then echo "cache: MODULE_CACHE=0 must turn it off" >&2; exit 1; fi
 
 # Settle after a pass: returns once the modalias count holds for two polls, at most GBOS_SETTLE_POLLS polls.
 sed -n '/^gbos_settle_devices() {/,/^}/p' "$ROOT/usb/hwdetect.sh" > "$TMP/settle.sh"
@@ -330,7 +389,26 @@ command mkdir -p "$U/drivers/usb-storage/1-1:1.0/host0/target0:0:0/0:0:0:0/block
 GBOS_SYSFS_ROOT="$TMP/usbsys" usb_settled >/dev/null || { echo "usb_settled: a stick with its disk is settled" >&2; exit 1; }
 command mkdir -p "$U/drivers/uas/2-1:1.0/host1"
 if GBOS_SYSFS_ROOT="$TMP/usbsys" usb_settled >/dev/null; then echo "usb_settled: a uas stick without its disk must not be settled" >&2; exit 1; fi
-grep -q 'STICK_SETTLE_S' "$ROOT/usb/stage0_init.sh" && grep -q 'n -ge 6' "$ROOT/usb/stage0_init.sh" || { echo "stage0: settle wait or 6 s cap missing" >&2; exit 1; }
+grep -q 'STICK_SETTLE_Q' "$ROOT/usb/stage0_init.sh" && grep -q 'n -ge 24' "$ROOT/usb/stage0_init.sh" && grep -q 'sleep 0.25' "$ROOT/usb/stage0_init.sh" || { echo "stage0: settle wait, quarter-second poll or 6 s cap missing" >&2; exit 1; }
+# The wait loop itself, with stubs: quiet USB ends it after the settle (7 polls = 1750 ms), a busy USB at the 6 s cap,
+# a stick that shows up wins, and before GBOSSYS appears it waits in whole seconds.
+sed -n '/^STICK=; SYS=; n=0; usbn=; still=0; waited=0$/,/^done$/p' "$ROOT/usb/stage0_init.sh" > "$TMP/wait.sh"
+[ -s "$TMP/wait.sh" ] || { echo "stage0: stick wait loop not found" >&2; exit 1; }
+wait_run() {  # $1 = polls before GBOSSYS appears, $2 = poll at which a stick appears (0 = never), $3 = busy USB (1/0)
+  ( set +e; calls=0; slept=
+    mdev() { calls=$((calls+1)); }
+    findfs() { case $1 in LABEL=GBOS) [ "$W_STICK" != 0 ] && [ $calls -ge $W_STICK ] && echo /dev/sdb1;; LABEL=GBOSSYS) [ $calls -gt $W_SYS ] && echo /dev/nvme0n1p5;; esac; }
+    usb_settled() { [ "$W_BUSY" = 1 ] && echo $calls || echo 30; }
+    sleep() { slept="$slept $1"; }
+    log() { echo "LOG $*"; }
+    W_SYS=$1; W_STICK=$2; W_BUSY=$3
+    . "$TMP/wait.sh"
+    echo "STICK=$STICK SYS=$SYS n=$n slept=$slept" )
+}
+o=$(wait_run 0 0 0); echo "$o" | grep -q 'after 1750 ms with GBOSSYS' || { echo "wait: quiet USB should settle at 1750 ms: $o" >&2; exit 1; }
+o=$(wait_run 0 0 1); echo "$o" | grep -q 'n=24 ' || { echo "wait: busy USB must stop at the 6 s cap: $o" >&2; exit 1; }
+o=$(wait_run 0 3 1); echo "$o" | grep -q 'STICK=/dev/sdb1' || { echo "wait: a stick that appears must win: $o" >&2; exit 1; }
+o=$(wait_run 2 0 0); echo "$o" | grep -q 'slept= 1 1 0.25' || { echo "wait: whole seconds before GBOSSYS, then quarters: $o" >&2; exit 1; }
 grep -q 'cmp -s /bin/busybox /gbos/busybox' "$ROOT/usb/stage0_init.sh" || { echo "stage0: busybox must be copied only when it changed" >&2; exit 1; }
 if grep -qx 'cp /bin/busybox /gbos/busybox 2>/dev/null' "$ROOT/usb/stage0_init.sh"; then echo "stage0: unconditional busybox copy is back" >&2; exit 1; fi
 
@@ -354,5 +432,36 @@ grep -qx 'log.tag.touchpad-inhibitor=ERROR' "$HOOK" 2>/dev/null || grep -q 'echo
 for _d in /dev/input /dev/dri /dev/snd; do
   sed -n '/^on early-init$/,/^on /p' "$HOOK" | grep -qx "    restorecon_recursive $_d" || { echo "early-init must relabel $_d" >&2; exit 1; }
 done
+
+# Qualcomm ath11k_pci Wi-Fi tuning: disables ASPM L1 substates, forced roaming, bgscan, and keeps 802.11 PS off only when ath11k_pci is loaded.
+sed -n '/^gbos_ath11k_wifi_tuning() {/,/^}/p' "$HOOK" > "$TMP/ath11k_wifi.sh"
+. "$TMP/ath11k_wifi.sh"
+AW_ROOT="$TMP/awroot"; AW_TMP="$TMP/awtmp"; AW_PCI="$TMP/awpci"
+command mkdir -p "$AW_ROOT/vendor/etc/wifi" "$AW_TMP" "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/link" "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/power"
+printf 'ctrl_interface=wlan0\nandroid_force_roaming_enabled=1\nbgscan_enabled=1\n' > "$AW_ROOT/vendor/etc/wifi/wpa_supplicant.conf"
+printf 'disable_scan_offload=1\np2p_disabled=1\nbgscan="simple:64:-70:360"\n' > "$AW_ROOT/vendor/etc/wifi/wpa_supplicant_overlay.conf"
+echo auto > "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/power/control"
+for _l in l1_aspm l1_1_aspm l1_2_aspm l1_1_pcipm l1_2_pcipm; do echo 1 > "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/link/$_l"; done
+: > "$TMP/aw_mounts"; : > "$TMP/aw_proc"
+mount() { echo "$*" >> "$TMP/aw_mounts"; }
+log() { :; }
+NEWROOT="$AW_ROOT" GBOS_PROC_MODULES="$TMP/aw_proc" GBOS_TMP="$AW_TMP" GBOS_SYS_PCI="$AW_PCI" gbos_ath11k_wifi_tuning
+[ ! -s "$TMP/aw_mounts" ] && [ -z "$GBOS_ATH11K_PS_RC" ] || { echo "ath11k_wifi: applied without ath11k_pci" >&2; exit 1; }
+[ "$(cat "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/link/l1_aspm")" = 1 ] || { echo "ath11k_wifi: touched ASPM without ath11k_pci" >&2; exit 1; }
+echo "ath11k_pci 36864 0 - Live 0x0" > "$TMP/aw_proc"
+NEWROOT="$AW_ROOT" GBOS_PROC_MODULES="$TMP/aw_proc" GBOS_TMP="$AW_TMP" GBOS_SYS_PCI="$AW_PCI" gbos_ath11k_wifi_tuning
+[ "$(wc -l < "$TMP/aw_mounts")" = 2 ] || { echo "ath11k_wifi: expected 2 bind mounts, got $(wc -l < "$TMP/aw_mounts")" >&2; exit 1; }
+[ "$(cat "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/power/control")" = on ]
+for _l in l1_aspm l1_1_aspm l1_2_aspm l1_1_pcipm l1_2_pcipm; do [ "$(cat "$AW_PCI/drivers/ath11k_pci/0000:71:00.0/link/$_l")" = 0 ]; done
+grep -qx 'android_force_roaming_enabled=0' "$AW_TMP/wpa_supplicant.conf"
+grep -qx 'bgscan_enabled=0' "$AW_TMP/wpa_supplicant.conf"
+! grep -q '^bgscan=' "$AW_TMP/wpa_supplicant_overlay.conf"
+printf '%s\n' "$GBOS_ATH11K_PS_RC" | grep -q 'service gbos_ath11k_ps /system/bin/sh -c "/vendor/bin/iw dev wlan0 set power_save off'
+printf '%s\n' "$GBOS_ATH11K_PS_RC" | grep -qx 'on property:init.svc.wpa_supplicant_mainline=running'
+printf '%s\n' "$GBOS_ATH11K_PS_RC" | grep -qx '    exec_background - root root -- /system/bin/settings put global wifi_scan_always_enabled 0'
+! printf '%s\n' "$GBOS_ATH11K_PS_RC" | grep -qx '    oneshot'
+WIFI_COUNTRY=US NEWROOT="$AW_ROOT" GBOS_PROC_MODULES="$TMP/aw_proc" GBOS_TMP="$AW_TMP" GBOS_SYS_PCI="$AW_PCI" gbos_ath11k_wifi_tuning
+printf '%s\n' "$GBOS_ATH11K_PS_RC" | grep -q 'service gbos_ath11k_ps /system/bin/sh -c "/vendor/bin/iw reg set US; /vendor/bin/iw dev wlan0 set power_save off'
+unset -f mount
 
 echo "BOOT_TUNING_TEST_PASS"

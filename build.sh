@@ -6,8 +6,11 @@
 #   ./build.sh --looper            -> dist/gbOS86-looper-YYYYMMDD.img (persistent /data, MODE=boot)
 #   ./build.sh --looper --data-size 32
 #   ./build.sh --dualboot --target /dev/sda -> install directly to disk alongside existing Windows/Linux
-#   ./build.sh -y                  don't ask before downloading (uses standard if not specified)
+#   ./build.sh --dualboot --target /dev/nvme0n1 --efi-part /dev/nvme0n1p5   name the EFI system partition (default: found by its GPT type)
+#   ./build.sh -y                 don't ask before downloading (uses standard if not specified)
 #   ./build.sh --dry-run           show what would be downloaded and built, change nothing
+#   ./build.sh --open-source-alpha  include the Open-Source Reimplementation of some Google modules (Alpha, off by default here;
+#                                  today: the thermal HAL, thermal/). GBOS_OPEN_SOURCE_ALPHA=1 does the same.
 #   GBOS_SENSOR_BUILD_INPUTS=... GBOS_SENSOR_BUILD_CLANG=... ./build.sh  (default: build/sensor-hal-inputs/INPUTS if present)
 #                                  also build the experimental Latitude 7320 Sensors sub-HAL
 #
@@ -15,8 +18,8 @@
 #   1. Google's OS: downloads Google's public Googlebook recovery image (7.7 GB) and extracts only the six partitions
 #      gbOS86 needs (about 8 GB, streamed, so the 19 GB disk image inside is never written to disk).
 #   2. busybox (Debian busybox-static, ~1 MB) via docker.
-#   3. Kernel modules (14 MB), firmware (70 MB) and the SwiftShader software Vulkan driver (AMD GPUs; 6 MB) built from this
-#      repo's sources, from the GitHub release.
+#   3. Kernel modules (14 MB), firmware (70 MB), the SwiftShader software Vulkan driver (AMD GPUs; 6 MB) and, once released,
+#      the RADV AMD GPU Vulkan driver, built from this repo's sources, from the GitHub release.
 #   4. Assembles the flashable image with tools/make_gbos86_image.sh (the kernel, patched libraries and installer
 #      tools are already in this repository).
 # Needs: macOS or Linux, docker (running), python3, curl, tar, xz, ~35 GB free disk.
@@ -28,12 +31,16 @@ DRY=0
 BUILD_TYPE=""
 DATA_GB=64
 AUTO_TAILOR=""
+# Open-Source Reimplementation of some Google modules (Alpha): "" = not decided (the menu asks, default no; gbos-x86 has yes), 0 = no, 1 = yes. Not tested in a VM.
+OPEN_ALPHA=${GBOS_OPEN_SOURCE_ALPHA:-}
 
 # Parse command line options
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) YES=1;;
     --dry-run) DRY=1;;
+    --open-source-alpha|--opensource-alpha) OPEN_ALPHA=1;;
+    --no-open-source-alpha|--no-opensource-alpha) OPEN_ALPHA=0;;
     -a|--auto|--host) AUTO_TAILOR=1;;
     --no-auto|--generic) AUTO_TAILOR=0;;
     --standard) BUILD_TYPE="standard";;
@@ -44,9 +51,11 @@ while [ $# -gt 0 ]; do
     --allow-internal) EXTRA_FLAGS="$EXTRA_FLAGS --allow-internal";;
     --allow-root) EXTRA_FLAGS="$EXTRA_FLAGS --allow-root";;
     --reformat) EXTRA_FLAGS="$EXTRA_FLAGS --reformat";;
+    --efi-part) shift; EFI_PART="$1";;
+    --efi-part=*) EFI_PART="${1#*=}";;
     --data-size) shift; DATA_GB="$1";;
     --data-size=*) DATA_GB="${1#*=}";;
-    -h|--help) sed -n '2,18p' "$0"; exit 0;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0;;
     *) echo "Unknown option: $1"; exit 1;;
   esac
   shift
@@ -132,6 +141,8 @@ if [ -z "$BUILD_TYPE" ]; then
           printf 'Enter target drive device (e.g. /dev/sda, /dev/nvme0n1): '
           read -r TARGET_DISK
         fi
+        printf 'EFI system partition (e.g. /dev/nvme0n1p5) [default: find it by its GPT type]: '
+        read -r EFI_PART
         ;;
       3|standard)
         BUILD_TYPE="standard"
@@ -152,14 +163,30 @@ if [ -z "$BUILD_TYPE" ]; then
         AUTO_TAILOR=0
         printf 'Enter target drive device (e.g. /dev/sda, /dev/sdb): '
         read -r TARGET_DISK
+        printf 'EFI system partition (e.g. /dev/sda1) [default: find it by its GPT type]: '
+        read -r EFI_PART
         ;;
       *)
         BUILD_TYPE="looper"
         AUTO_TAILOR=1
         ;;
     esac
+    if [ -z "$OPEN_ALPHA" ]; then
+      echo
+      echo "Open-Source Reimplementation of some Google modules (Alpha): replaces closed Google parts with open code"
+      echo "written from public Android sources. Today: the thermal HAL (needs the Android NDK, about 660 MB, one-off). Not tested"
+      echo "on a real laptop yet; switch it off again later with THERMAL_HAL=0 in gbos/gbos.cfg."
+      printf 'Include it? [y/N] '
+      read -r oa
+      case "$oa" in y|Y|yes|YES) OPEN_ALPHA=1;; *) OPEN_ALPHA=0;; esac
+    fi
   fi
 fi
+case "$OPEN_ALPHA" in 1|0) ;; '') OPEN_ALPHA=0;; *) echo "GBOS_OPEN_SOURCE_ALPHA must be 0 or 1, not '$OPEN_ALPHA'"; exit 1;; esac
+# gbos.cfg keys the Alpha option sets, for this image only: on matches usb/gbos.cfg, off writes the Google setting so the image says what it has.
+# A new open module adds its key here.
+OPEN_ALPHA_CFG="THERMAL_HAL=0"
+[ "$OPEN_ALPHA" = 1 ] && OPEN_ALPHA_CFG="THERMAL_HAL=1"
 
 REL=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/pve-modules-r7   # r7 = the module tree of kernel #68 (virtio, IPU6, virtio_gpu.dumb_xbgr)
 MODS=gbos86-modules-6.18.21-gbos-whl-r7.tar.xz;            MODS_SHA=c8b4f9cbd8761cdb3db228538f5fdd240e12387a46663c1e59d140004fc95121
@@ -170,10 +197,25 @@ FW=gbos86-firmware-12dfe670-sof2026.09.2-r4.tar.xz;        FW_SHA=8ad4ce620194e6
 REL_KSU=https://github.com/tiann/KernelSU/releases/download/v3.3.1
 KSU_APK=KernelSU_v3.3.1_32680-release.apk;                  KSU_APK_SHA=b4a059ace71de2fa65cc7f12b1c58d55fc23ab25e057ee4230ce779742abe450
 KSUD=ksud-x86_64-linux-android;                             KSUD_SHA=5324a1e8f2f3c74dc69624c4cd973fb9bc1d5da3614a2f2e694583f73bd13cbd
+# The gbOS86 Updater app (updater-app/): over-the-air system updates (docs/system-update.md). The APK is built by updater-app/build.sh and
+# signed with the project's app key (never committed); release updater-r1 holds the signed build, so images built here get it too.
+# A build you made yourself (usb/gbos86-updater.apk present) is left alone.
+REL_UPD=https://github.com/linuxkid473/gbos-x86/releases/download/updater-r1
+UPD=gbos86-updater-2.0.apk;                                 UPD_SHA=8c5b37d921031300b92648671ca81f43eddb7a67fb395fc2c37ffc7ec235ecd8
+# Open thermal HAL (thermal/, Open-Source Reimplementation Alpha option): a prebuilt binary from release thermal-r1, pinned by sha256, so the
+# option needs no NDK. GBOS_THERMAL_BUILD=1 builds it from source instead (thermal/fetch_ndk.sh + thermal/build.sh). A usb/gbos_thermal_hal
+# you built yourself is left alone.
+REL_THM=https://github.com/linuxkid473/gbos-x86/releases/download/thermal-r1
+THM=gbos_thermal_hal;                                      THM_SHA=ddcd720f30f7838aaf5f532a2c15ac2463f4e7218825defe180d2174a9721f50
 # SwiftShader as an Android Vulkan HAL (tools/swiftshader-android/build.sh): hook.sh binds it over Google's Intel Vulkan driver on
 # laptops without an Intel GPU (AMD, NVIDIA) or on older Intel laptops (Gen <= 8 Broadwell/Haswell) lacking hardware Vulkan in Google's image.
 REL_SWR=https://github.com/nveloper/PVE-GoogleBookOS/releases/download/external-e1
 SWR=gbos86-swr-r1.tar.xz;                                  SWR_SHA=7faaa84e3453523ae80d3792983e13d88324e6ce66367a93260e53541147f66a
+# RADV, Mesa's AMD Vulkan driver as an Android Vulkan HAL (tools/radv-android/build.sh, packed by tools/package_radv.sh): with
+# usb/patched/vulkan.radv.so on the stick, hook.sh renders on the AMD GPU instead of SwiftShader (GPU_VULKAN=auto in gbos.cfg).
+# Empty RADV_SHA = not released yet, so nothing is fetched. GBOS_RADV=0 ./build.sh does not fetch it (AMD laptops then use SwiftShader).
+REL_RADV=https://github.com/linuxkid473/gbos-x86/releases/download/v41
+RADV=gbos86-radv-r1.tar.xz;                                RADV_SHA=
 # The Google build comes from lapis/BUILD (one place to change when moving to a new build: see porting.md)
 . lapis/BUILD; GOOGLE=$URL
 PARTS="system_a vendor_a product_a system_ext_a system_dlkm_a vendor_dlkm_a"
@@ -184,6 +226,7 @@ sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' '
 # The module tree has to be the one built with usb/out/BOOTX64.EFI: its directory is named after the kernel's release (usb/hwdetect.sh binds
 # gbos/modules/lib/modules/$(uname -r)) and a tree from another build is rejected by the kernel (module signature, symbol CRCs).
 KREL=$(grep -a -m1 -o '[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*-gbos-whl+\{0,1\} (' usb/out/BOOTX64.EFI 2>/dev/null | sed 's/ ($//')
+# (Upstream looks for ucsi_acpi.ko, new in ITS r7; ours, kernel #68 with virtio, is another build. Raise this with the next modules release.)
 have_mods() {
   [ -n "$KREL" ] && {
     [ -f "usb/modules/lib/modules/$KREL/kernel/drivers/iio/accel/hid-sensor-accel-3d.ko" ] || \
@@ -192,15 +235,41 @@ have_mods() {
   }
 }
 have_swr() { [ -f usb/patched/vulkan.swiftshader.so ]; }
+# Off by default here: the app follows gbos-x86's update feed, whose kernel has no virtio, so one of its updates would leave a VM
+# without its disk and screen. GBOS_UPDATER=1 includes it (laptops).
+want_upd() { [ "${GBOS_UPDATER:-0}" = 1 ]; }
+have_upd() { ! want_upd || [ -f usb/gbos86-updater.apk ]; }
+want_radv() { [ -n "$RADV_SHA" ] && [ "${GBOS_RADV:-1}" != 0 ] && [ ! -f usb/patched/vulkan.radv.so ]; }
 have_ksu() { [ -f usb/ksu/manager.apk ] && [ -f usb/ksu/ksud ]; }
 have_parts() {
   [ -f build/super.img ] && [ -f build/super.layout ] && return 0
-  for p in $PARTS; do [ -s lapis/parts/$p.img ] || return 1; done
+  # sizes against lapis/parts.sha256 (cheap): partitions of another Google build (an older checkout) are extracted again
+  for p in $PARTS; do
+    [ -s lapis/parts/$p.img ] || return 1
+    [ "$(wc -c < lapis/parts/$p.img | tr -d ' ')" = "$(awk -v f="$p.img" '$3 == f { print $2 }' lapis/parts.sha256)" ] || return 1
+  done
 }
-fetch() { # url dest sha
+fetch() { # url dest sha  (sha "parts-checked": no file checksum; only for recovery.zip, whose partitions are checked after extraction)
   mkdir -p "$(dirname "$2")"
-  curl -fL --retry 5 -C - -o "$2" "$1" || die "download failed: $1"
-  [ "$(sha "$2")" = "$3" ] || { rm -f "$2"; die "checksum mismatch for $1 (file deleted, run again)"; }
+  case "$3" in parts-checked) ;; *[!0-9a-f]*|'') die "internal: no sha256 for $1";; esac
+  # Already on disk and verified (an earlier run, or a hand-run curl after a dropped connection): don't download again.
+  if [ "$3" != parts-checked ] && [ -s "$2" ] && [ "$(sha "$2")" = "$3" ]; then
+    say "    $2 already here (sha256 ok, not downloaded again)"
+    return 0
+  fi
+  if [ "$3" = parts-checked ] && [ -s "$2" ]; then
+    _len=$(curl -sIL --max-time 30 "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" { l = $2 } END { print l }')
+    if [ -n "$_len" ] && [ "$(wc -c < "$2" | tr -d ' ')" = "$_len" ]; then
+      say "    $2 already here (complete; its partitions are checked after extraction)"
+      return 0
+    fi
+  fi
+  # --http1.1: mobile/hotspot links drop HTTP/2 streams mid-transfer (curl 92, "stream was not closed cleanly").
+  # --retry-all-errors: also retry the resets and partial-transfer errors, not just the 5xx family.
+  # A failed download keeps the partial file, so re-running resumes instead of starting over.
+  curl -fL --http1.1 --retry 8 --retry-all-errors --retry-delay 5 -C - -o "$2" "$1" \
+    || die "download failed: $1 (partial $2 kept: run again to resume)"
+  [ "$3" = parts-checked ] || [ "$(sha "$2")" = "$3" ] || { rm -f "$2"; die "checksum mismatch for $1 (file deleted, run again)"; }
 }
 
 for c in python3 curl tar xz; do command -v $c >/dev/null 2>&1 || die "missing '$c'"; done
@@ -216,7 +285,20 @@ have_mods || NEED="$NEED\n  - $MODS (14 MB, from this project's GitHub release)"
 [ -f usb/firmware/rtl_nic/rtl8168h-2.fw ] || NEED="$NEED\n  - $FW (70 MB, from this project's GitHub release)"
 [ "${GBOS_IPU6_CAMERA_BRIDGE:-1}" != 1 ] || [ -f usb/firmware/intel/ipu/ipu6_fw.bin ] || NEED="$NEED\n  - ipu6_fw.bin + LICENSE (Latitude 7320 cameras, about 1 MB, from Intel's ipu6-camera-bins on GitHub)"
 have_swr || NEED="$NEED\n  - $SWR (software GPU driver for AMD graphics, 6 MB, from this project's GitHub release)"
+want_radv && NEED="$NEED\n  - $RADV (AMD GPU Vulkan driver RADV, from this project's GitHub release; GBOS_RADV=0 to skip)"
 have_ksu || NEED="$NEED\n  - $KSU_APK + $KSUD (19 MB, from the KernelSU release on GitHub)"
+have_upd || NEED="$NEED\n  - $UPD (the gbOS86 Updater app for over-the-air updates, 0.3 MB, from this project's GitHub release)"
+# Open-Source Reimplementation (Alpha): the thermal HAL binary comes from release thermal-r1 (or, with GBOS_THERMAL_BUILD=1, is built here
+# from thermal/ with the NDK and the Linux SDK's aidl, in docker).
+OPEN_NDK=${GBOS_ANDROID_DIR:-$HOME/Android}/ndk/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
+open_alpha_need_binary() { [ "$OPEN_ALPHA" = 1 ] && [ ! -x usb/gbos_thermal_hal ]; }
+if open_alpha_need_binary; then
+  if [ "${GBOS_THERMAL_BUILD:-0}" = 1 ]; then
+    [ -x "$OPEN_NDK" ] || NEED="$NEED\n  - Android NDK r27d (about 660 MB, from dl.google.com, checked against its published SHA-1) to build the open thermal HAL"
+  else
+    NEED="$NEED\n  - $THM (the open thermal HAL, 0.9 MB, from this project's GitHub release; GBOS_THERMAL_BUILD=1 builds it from source instead)"
+  fi
+fi
 if [ -z "$NEED" ]; then say "everything is already downloaded"; else
   printf 'This will download:%b\n' "$NEED"
 fi
@@ -231,9 +313,14 @@ if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
 else
   echo "Experimental Sensors sub-HAL: not included (set GBOS_SENSOR_BUILD_INPUTS to the prepared compact build inputs)."
 fi
-echo "Goodix fingerprint HAL: will build from the local Android image and be enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
+if [ "$OPEN_ALPHA" = 1 ]; then
+  echo "Open-Source Reimplementation (Alpha): on ($OPEN_ALPHA_CFG in this image; --no-open-source-alpha to leave it out). Not tested on hardware yet."
+else echo "Open-Source Reimplementation (Alpha): off ($OPEN_ALPHA_CFG in this image; --open-source-alpha includes it)."; fi
+echo "Goodix fingerprint HAL: will build from the local Android image if the kernel build setup is there (else left out with a warning), enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
 # Latitude 7320 cameras (IPU6 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
-# usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it.
+# usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it. Left unset, a kernel/module/firmware
+# payload that lacks the IPU6 parts (release firmware r4) only turns them off with a warning; =1 makes it an error.
+CAMERA_EXPLICIT=${GBOS_IPU6_CAMERA_BRIDGE:+1}
 GBOS_IPU6_CAMERA_BRIDGE=${GBOS_IPU6_CAMERA_BRIDGE:-1}
 if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
   echo "Latitude 7320 cameras: on (GBOS_IPU6_CAMERA_BRIDGE=0 to leave them off); calibration $( [ -d usb/camera ] && echo "from usb/camera/" || echo "missing (generic colour; copy gbos/camera/ from a working stick into usb/camera/)")."
@@ -245,8 +332,17 @@ if [ -n "$NEED" ] && [ $YES = 0 ]; then printf '\nContinue? [y/N] '; read -r a; 
 
 if ! have_parts; then
   say "1/4 Google's OS image"
-  fetch "$GOOGLE" lapis/recovery.zip "$(cut -d' ' -f1 lapis/recovery.zip.sha256)"
-  python3 tools/fetch_google_parts.py lapis/recovery.zip lapis/parts $PARTS
+  # What is checked is each extracted partition, against lapis/parts.sha256 (tools/pin_parts.sh, made when porting; a build ported
+  # from Google's delta OTA has no recovery.zip checksum). lapis/recovery.zip.sha256, when it holds one, is checked as well.
+  grep -q "^# Google build $BUILD_ID:" lapis/parts.sha256 2>/dev/null || die "lapis/parts.sha256 is not for Google build $BUILD_ID (tools/pin_parts.sh, porting.md)"
+  ZSHA=$(cut -d' ' -f1 lapis/recovery.zip.sha256 2>/dev/null | grep -E '^[0-9a-f]{64}$' || true)
+  fetch "$GOOGLE" lapis/recovery.zip "${ZSHA:-parts-checked}"
+  rm -rf lapis/parts
+  python3 tools/fetch_google_parts.py lapis/recovery.zip lapis/parts $PARTS || die "extracting the partitions from lapis/recovery.zip failed"
+  if ! sh tools/pin_parts.sh lapis/parts --check; then
+    rm -rf lapis/parts; rm -f lapis/recovery.zip
+    die "Google's recovery image does not hold the partitions this version of gbOS86 was made for (lapis/parts.sha256): deleted it; run again, and report it if it happens again"
+  fi
   [ "${KEEP_ZIP:-0}" = 1 ] || rm -f lapis/recovery.zip
 else say "1/4 Google's OS image: already extracted"; fi
 
@@ -268,28 +364,30 @@ if [ ! -f usb/firmware/rtl_nic/rtl8168h-2.fw ]; then
   fetch "$REL_FW/$FW" "build/dl/$FW" "$FW_SHA"; tar -xJf "build/dl/$FW" -C usb
 else say "    firmware: present"; fi
 # Latitude 7320 cameras (GBOS_IPU6_CAMERA_BRIDGE=1): Intel's IPU6 firmware is not in the firmware bundle; it comes from
-# ipu6-camera-bins at the commit tools/fetch_firmware.sh pins. The payload check needs the firmware and this kernel's module tree,
-# so it runs here, after both are in place, and only when the cameras are on.
-if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
-  if [ ! -f usb/firmware/intel/ipu/ipu6_fw.bin ]; then
-    eval "$(grep -E '^IPU6_(BINS_COMMIT|FW_SHA256|LICENSE_SHA256)=' tools/fetch_firmware.sh)"
-    IPU6_RAW=https://raw.githubusercontent.com/intel/ipu6-camera-bins/$IPU6_BINS_COMMIT
-    fetch "$IPU6_RAW/lib/firmware/intel/ipu/ipu6_fw.bin" usb/firmware/intel/ipu/ipu6_fw.bin "$IPU6_FW_SHA256"
-    [ -f usb/firmware/intel/ipu/LICENSE ] || fetch "$IPU6_RAW/LICENSE" usb/firmware/intel/ipu/LICENSE "$IPU6_LICENSE_SHA256"
-  else say "    IPU6 camera firmware: present"; fi
-  (
-    CAMERA_CONFIG=$(mktemp)
-    trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
-    python3 tools/extract_ikconfig.py usb/out/BOOTX64.EFI > "$CAMERA_CONFIG" ||
-      die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
-    sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
-  ) || die "the Latitude 7320 camera payload is incomplete (above); GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without the cameras"
+# ipu6-camera-bins at the commit tools/fetch_firmware.sh pins. The payload check follows below, once everything is in place.
+if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ] && [ ! -f usb/firmware/intel/ipu/ipu6_fw.bin ]; then
+  eval "$(grep -E '^IPU6_(BINS_COMMIT|FW_SHA256|LICENSE_SHA256)=' tools/fetch_firmware.sh)"
+  IPU6_RAW=https://raw.githubusercontent.com/intel/ipu6-camera-bins/$IPU6_BINS_COMMIT
+  fetch "$IPU6_RAW/lib/firmware/intel/ipu/ipu6_fw.bin" usb/firmware/intel/ipu/ipu6_fw.bin "$IPU6_FW_SHA256"
+  [ -f usb/firmware/intel/ipu/LICENSE ] || fetch "$IPU6_RAW/LICENSE" usb/firmware/intel/ipu/LICENSE "$IPU6_LICENSE_SHA256"
+fi
+# Meteor Lake and newer (SOF ACE) load the HDA-generic topology from intel/sof-ace-tplg. Firmware r4 is older than the copy
+# tools/fetch_firmware.sh makes there (issue 17), so without this the card never appears ("SOF firmware and/or topology file
+# not found", Samsung Galaxy Book4 Pro, issue 80). The files are the same as in sof-ipc4-tplg; FAT has no symlinks.
+if [ -d usb/firmware/intel/sof-ipc4-tplg ] && [ ! -f usb/firmware/intel/sof-ace-tplg/sof-hda-generic-2ch.tplg ]; then
+  mkdir -p usb/firmware/intel/sof-ace-tplg && cp usb/firmware/intel/sof-ipc4-tplg/sof-hda-generic*.tplg usb/firmware/intel/sof-ace-tplg/ \
+    && say "    firmware: SOF HDA-generic topologies copied to intel/sof-ace-tplg (Meteor Lake and newer)"
 fi
 if ! have_swr; then
   # Only AMD laptops need it: a failed download is a warning, not the end of the build (Intel images are complete without it).
   if ( fetch "$REL_SWR/$SWR" "build/dl/$SWR" "$SWR_SHA" ) && tar -xJf "build/dl/$SWR" -C usb; then :
   else printf '\nWARNING: no software GPU driver in this image; it will not render on AMD graphics (Intel laptops are unaffected).\n'; fi
 else say "    software GPU driver (SwiftShader): present"; fi
+if want_radv; then
+  # Only AMD laptops use it, and SwiftShader stays on the stick as the fallback: a failed download is a warning.
+  if ( fetch "$REL_RADV/$RADV" "build/dl/$RADV" "$RADV_SHA" ) && tar -xJf "build/dl/$RADV" -C usb && [ -f usb/patched/vulkan.radv.so ]; then :
+  else rm -f usb/patched/vulkan.radv.so; printf '\nWARNING: no RADV in this image; AMD graphics will render on the CPU (SwiftShader).\n'; fi
+elif [ -f usb/patched/vulkan.radv.so ]; then say "    AMD GPU driver (RADV): present"; fi
 if ! have_ksu; then
   # KernelSU's userspace: the manager app (the kernel only accepts the official signature) and the daemon.
   mkdir -p usb/ksu
@@ -297,6 +395,31 @@ if ! have_ksu; then
   fetch "$REL_KSU/$KSUD" "usb/ksu/ksud" "$KSUD_SHA"
   chmod 755 usb/ksu/ksud
 else say "    KernelSU manager + ksud: present"; fi
+if ! have_upd; then
+  # Over-the-air updates need the app; a failed download is a warning (the image still boots, updates then come from the stick).
+  if ( fetch "$REL_UPD/$UPD" "usb/gbos86-updater.apk" "$UPD_SHA" ); then :
+  else printf '\nWARNING: no Updater app in this image; over-the-air updates will not be offered (update with the stick instead).\n'; fi
+elif want_upd; then say "    Updater app: present"; fi
+
+# Latitude 7320 cameras: check the payload only now, after step 3/4 put the module tree and firmware in usb/ (a fresh clone has
+# neither before; issue 65). The release firmware (r4) has no ipu6_fw.bin (the modules r7 have the IPU6 driver), so without
+# tools/fetch_firmware.sh the bridge cannot work: left unset, it is then turned off.
+if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
+  say "Latitude 7320 cameras: checking the kernel, modules and firmware"
+  if (
+    CAMERA_CONFIG=$(mktemp)
+    trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
+    python3 tools/extract_ikconfig.py usb/out/BOOTX64.EFI > "$CAMERA_CONFIG" ||
+      die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
+    sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
+  ); then :
+  elif [ -n "$CAMERA_EXPLICIT" ]; then
+    die "GBOS_IPU6_CAMERA_BRIDGE=1, but the camera payload is incomplete (see above)"
+  else
+    printf '\nWARNING: Latitude 7320 cameras left out of this image (payload incomplete, see above; other laptops are unaffected).\n'
+    GBOS_IPU6_CAMERA_BRIDGE=0
+  fi
+fi
 
 SENSOR_PAYLOAD=
 if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
@@ -305,21 +428,45 @@ if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
   sh sensors/trogdor/image_payload.sh build-docker "$GBOS_SENSOR_BUILD_INPUTS" "$SENSOR_PAYLOAD" "${GBOS_SENSOR_BUILD_CLANG:-}"
 fi
 
+if [ "$OPEN_ALPHA" = 1 ]; then
+  say "Open-Source Reimplementation (Alpha): the thermal HAL"
+  if open_alpha_need_binary; then
+    if [ "${GBOS_THERMAL_BUILD:-0}" = 1 ]; then
+      [ -x "$OPEN_NDK" ] || sh thermal/fetch_ndk.sh || die "could not get the Android NDK for the open thermal HAL (or build without it: --no-open-source-alpha)"
+      sh thermal/build.sh || die "the open thermal HAL did not build (see above; it needs docker image gbos-android-build and the Linux Android SDK in ~/Android/Sdk-linux, see thermal/README.md). Build without it: --no-open-source-alpha"
+    else
+      fetch "$REL_THM/$THM" "build/dl/$THM" "$THM_SHA"
+      cp "build/dl/$THM" usb/gbos_thermal_hal && chmod 755 usb/gbos_thermal_hal
+    fi
+  else echo "    usb/gbos_thermal_hal: present"; fi
+  [ -x usb/gbos_thermal_hal ] || die "usb/gbos_thermal_hal is missing"
+fi
+
 say "Building Goodix 27c6:6384 fingerprint HAL"
-sh fingerprint/build_image.sh lapis/parts
+# It needs the kernel build setup (docker images gbos-erofs and gbos-kbuild, volume gbos-ksrc with clang), which an image build from
+# the release kernel does not have (issue 65). Without it the image just has no gbos_fp (make_gbos86_image.sh copies it only if
+# present), which only matters on laptops with the USB reader 27c6:6384.
+if ! sh fingerprint/build_image.sh lapis/parts; then
+  printf '\nWARNING: no Goodix fingerprint HAL in this image (needs the kernel build setup, see above); only USB reader 27c6:6384 is affected.\n'
+fi
 
 if [ "$BUILD_TYPE" = "dualboot" ]; then
   [ -n "$TARGET_DISK" ] || die "Target disk required for dualboot. Pass --target /dev/sdX"
   say "4/4 installing gbOS86 in dual-boot mode onto $TARGET_DISK"
   [ $DRY -eq 1 ] && EXTRA_FLAGS="$EXTRA_FLAGS --dry-run"
   [ "$AUTO_TAILOR" = 1 ] && EXTRA_FLAGS="$EXTRA_FLAGS --auto"
+  if [ -n "${EFI_PART:-}" ]; then
+    case "$EFI_PART" in /dev/*[!/]) ;; *) die "--efi-part needs a partition device such as /dev/nvme0n1p5, not '$EFI_PART'";; esac
+    case "$EFI_PART" in *[[:space:]]*) die "--efi-part: '$EFI_PART' contains a space";; esac
+    EXTRA_FLAGS="$EXTRA_FLAGS --efi-part $EFI_PART"
+  fi
   [ "$(uname -s)" = Linux ] || die "--dualboot partitions a disk with Linux tools (sgdisk, lsblk): run it from Linux"
-  sudo env GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/install_dualboot.sh --target "$TARGET_DISK" --data-size "${DATA_GB}G" $EXTRA_FLAGS
+  sudo env GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_OPEN_ALPHA_CFG="$OPEN_ALPHA_CFG" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/install_dualboot.sh --target "$TARGET_DISK" --data-size "${DATA_GB}G" $EXTRA_FLAGS
 else
   say "4/4 building the image ($BUILD_TYPE)"
   MAKE_FLAGS="--type $BUILD_TYPE --data-size $DATA_GB"
   [ "$AUTO_TAILOR" = 1 ] && MAKE_FLAGS="$MAKE_FLAGS --auto"
-  GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/make_gbos86_image.sh $MAKE_FLAGS
+  GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_OPEN_ALPHA_CFG="$OPEN_ALPHA_CFG" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/make_gbos86_image.sh $MAKE_FLAGS
   echo
   echo "Done. Flash the .img in dist/ to a USB stick or target drive (balenaEtcher, Rufus, or dd), then boot it."
 fi

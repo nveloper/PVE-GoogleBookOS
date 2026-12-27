@@ -42,10 +42,31 @@ public class CoreTest {
         Feed f = Feed.parseSigned(read("feed.good"), mod);
         check("feed: parses and verifies", f.seq == 4242 && f.googleBuild == 16000001 && f.asset("full") != null && f.googleParts.size() == 2
                 && f.canRebuildSuper() && f.bases.size() == 1 && f.notes.size() == 1);
-        check("feed: google_version and its short name", "CL3B.260622.276.R5".equals(f.googleVersion)
-                && "R5".equals(Feed.googleName(f.googleVersion, f.googleBuild)));
-        check("googleName: no version -> build number", "build 16658739".equals(Feed.googleName(null, 16658739))
-                && "R4".equals(Feed.googleName("CL3B.260622.276.R4", 16658739)) && "ABC1".equals(Feed.googleName("ABC1", 1)));
+        check("feed: google_version, named by build number", "CL3B.260622.276.R5".equals(f.googleVersion)
+                && ("build " + f.googleBuild).equals(Feed.googleName(f.googleVersion, f.googleBuild)));
+        check("googleName: build number, never the .R suffix", "build 16658739".equals(Feed.googleName(null, 16658739))
+                && "build 16833189".equals(Feed.googleName("CL3B.260622.286.R2", 16833189))
+                && "CL3B.260622.286.R2".equals(Feed.googleName("CL3B.260622.286.R2", 0))
+                && "unknown".equals(Feed.googleName(null, 0)) && "unknown".equals(Feed.googleName("", 0)));
+        check("feed: no GBOS Update line = no number", f.number() == 0 && "update 4242".equals(f.label())
+                && "Update 4242".equals(f.title()) && "gbOS86 update 4242".equals(f.name()) && f.notes().size() == 1);
+        {   // main-repository numbering: the first note "GBOS Update #N" names the update and is not shown as a note
+            StringBuilder nb = new StringBuilder(); int n = 0; boolean put = false;
+            for (String l : new String(read("feed.good"), "US-ASCII").split("\n")) {
+                if (l.startsWith("end ") || l.startsWith("rsa3072-sha256 ")) continue;
+                if (!put && l.startsWith("note ")) { nb.append("note GBOS Update #7\n"); n++; put = true; }
+                nb.append(l).append('\n'); n++;
+            }
+            Feed g = Feed.parse(nb.append("end ").append(n).append('\n').toString());
+            check("feed: GBOS Update #7 from the first note", g.number() == 7 && "GBOS Update #7".equals(g.label())
+                    && "GBOS Update #7".equals(g.title()) && "GBOS Update #7".equals(g.name()));
+            check("feed: the number line is not listed as a note", g.notes().size() == 1 && g.notes().get(0).equals(f.notes().get(0))
+                    && g.notes.size() == 2);
+            check("feed: only an exact first note counts", Feed.numberOf("GBOS Update #0") == 0 && Feed.numberOf("GBOS Update #12 fix") == 0
+                    && Feed.numberOf("gbos update #3") == 0 && Feed.numberOf("GBOS Update #12") == 12 && Feed.numberOf(null) == 0);
+            check("label: installed seq with a remembered number", "GBOS Update #3".equals(Feed.name(202612051200L, 3))
+                    && "gbOS86 update 202612051200".equals(Feed.name(202612051200L, 0)));
+        }
         throwsWith("feed: a malformed google_version is refused", "google_version", () -> Feed.parseSigned(read("feed.badversion"), mod));
         throwsWith("feed: another key is refused", "signature", () -> Feed.parseSigned(read("feed.good"), other));
         byte[] t = read("feed.good");
@@ -129,6 +150,20 @@ public class CoreTest {
         // ---- RSA against openssl
         check("rsaVerify: openssl's signature checks out", Util.rsaVerify(read("msg.bin"), text("msg.sig"), mod));
         check("rsaVerify: not with another key", !Util.rsaVerify(read("msg.bin"), text("msg.sig"), other));
+
+        // ---- bug report encryption (tools/open_report.sh decrypts it after this program: test_updater_core.sh)
+        try (java.io.InputStream in = new java.io.FileInputStream(new File(T, "report.tar.gz"));
+             java.io.OutputStream o = new java.io.FileOutputStream(new File(T, "report.enc"))) {
+            ReportCrypto.encrypt(in, o, mod);
+        }
+        byte[] enc = read("report.enc");
+        check("report: header and size (header + 384 + 16 + data + 32)", new String(enc, 0, 26, "US-ASCII").equals(ReportCrypto.HEADER)
+                && enc.length == 26 + 384 + 16 + read("report.tar.gz").length + 32);
+        throwsWith("report: a 2048-bit key is refused", "RSA-3072", () -> ReportCrypto.encrypt(new java.io.ByteArrayInputStream(new byte[1]),
+                new java.io.ByteArrayOutputStream(), mod.substring(256)));
+        String url = ReportCrypto.issueUrl("owner/repo", "gbos86-0123abcd", 202611241104L, "R5", "gbos86-report-0123abcd-202611261200.zip");
+        check("report: issue link names the report and the file, URL-encoded, no spaces", url.startsWith("https://github.com/owner/repo/issues/new?title=Bug%20report%20gbos86-0123abcd")
+                && url.contains("gbos86-report-0123abcd-202611261200.zip") && !url.contains(" ") && !url.contains("\n"));
 
         if (fails == 0) System.out.println("CORE_JAVA_PASS");
         else System.out.println(fails + " FAILED");

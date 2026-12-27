@@ -99,6 +99,7 @@ FWP=/sys/module/firmware_class/parameters/path
 if [ "$HWDETECT" != 0 ] && [ -f $G/hwdetect.sh ] && [ -d $G/modules/lib/modules ]; then
   . $G/hwdetect.sh
   gbos_hwdetect 15
+  gbos_volkeys_load
   # zram (Android's mmd_setup aborts without it, see "zram setup failed" in crash.txt) must be loadable: when it is not in the
   # initramfs the early modprobe above fails, and the module tree from the stick is mounted only now.
   grep -q '^zram ' /proc/modules || { modprobe zram && log "hook: zram loaded (after hwdetect)" || log "hook: modprobe zram FAILED (after hwdetect)"; }
@@ -134,6 +135,40 @@ else
     echo -n /postinstall/gbos/firmware > $FWP
   fi
 fi
+
+# Optional compressed swap in RAM (zram). Off by default: Google's mmd (which would set up 24 GB zram plus disk writeback) is
+# removed below, so zram0 exists but nothing swaps on it. ZRAM in gbos.cfg: 0/empty off, 1 = half the RAM, N% of the RAM
+# (1-200), or a size like 4G / 2048M. ZRAM_ALGO: lz4 (default, fastest), zstd (smaller), lzo-rle (kernel default).
+# Set up here, before Android starts; swap is kernel-wide, so it stays on after switch_root. No writeback to any disk.
+# gbos_zram_bytes CFG MEMTOTAL_KB: prints the zram size in bytes, nothing when off or invalid (exit 1 when invalid).
+gbos_zram_bytes() {
+  case "$1" in
+    ''|0|off|no) return 0;;
+    1|on|yes) echo $(( $2 * 1024 / 2 ));;
+    *%) _zp=${1%\%}; case "$_zp" in ''|*[!0-9]*) return 1;; esac
+        [ "$_zp" -ge 1 ] && [ "$_zp" -le 200 ] || return 1; echo $(( $2 * 1024 * _zp / 100 ));;
+    *[Gg]) _zp=${1%?}; case "$_zp" in ''|*[!0-9]*) return 1;; esac; [ "$_zp" -ge 1 ] || return 1; echo $(( _zp * 1073741824 ));;
+    *[Mm]) _zp=${1%?}; case "$_zp" in ''|*[!0-9]*) return 1;; esac; [ "$_zp" -ge 64 ] || return 1; echo $(( _zp * 1048576 ));;
+    *) return 1;;
+  esac
+}
+gbos_zram_setup() {
+  _zb=$(gbos_zram_bytes "$ZRAM" "$(sed -n 's/^MemTotal: *\([0-9]*\) kB/\1/p' /proc/meminfo)") \
+    || { log "hook: ZRAM: invalid ZRAM=$ZRAM in gbos.cfg (use 0, 1, 50% or 4G): zram swap off"; return 1; }
+  [ -n "$_zb" ] || return 0
+  _zs=/sys/block/zram0
+  [ -e $_zs/disksize ] || modprobe zram 2>/dev/null
+  [ -e $_zs/disksize ] && [ -b /dev/zram0 ] || { log "hook: ZRAM: no zram0 device (zram module missing?): zram swap off"; return 1; }
+  _za=${ZRAM_ALGO:-lz4}
+  if grep -qw "$_za" $_zs/comp_algorithm 2>/dev/null; then echo "$_za" > $_zs/comp_algorithm 2>/dev/null
+  else log "hook: ZRAM: algorithm $_za not offered ($(cat $_zs/comp_algorithm 2>/dev/null)), kernel default kept"; fi
+  if echo "$_zb" > $_zs/disksize && mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0; then
+    log "hook: ZRAM: swap on /dev/zram0, $(( _zb / 1048576 )) MiB, $(sed -n 's/.*\[\(.*\)\].*/\1/p' $_zs/comp_algorithm) (ZRAM=$ZRAM)"
+  else
+    log "hook: ZRAM: setup FAILED (disksize $_zb, ZRAM=$ZRAM): zram swap off"; return 1
+  fi
+}
+gbos_zram_setup
 
 # The HID-IIO sensor HAL runs as system and writes these attributes when activating or batching.
 # The stock ueventd rules cover an unprefixed sampling_frequency, but HID exposes the prefixed names.
@@ -308,6 +343,66 @@ gbos_enable_latitude7320_brightness() {
 }
 gbos_enable_latitude7320_brightness
 
+# Settings > System > Software update > "gbOS86 updates": a static overlay of Google's Settings (usb/display/
+# gbos-updater-settings.apk, tools/build_settings_updater_overlay.sh) turns on the "additional system update" entry Settings
+# keeps for device makers and points it at the gbOS86 Updater. Only with the updater installed; SETTINGS_UPDATER=0 skips it.
+# /vendor/overlay is writable when the Latitude sensor step overlaid /vendor (above); otherwise a tmpfs takes its place with
+# Google's overlays bound back in (as /vendor/apex below). Runs after the sensor step: its overlayfs would hide this tmpfs.
+gbos_settings_updater_entry() {
+  _su_dir=${NEWROOT:-/new}/vendor/overlay
+  _su_apk=gbos-updater-settings.apk
+  _su_src=$G/display/$_su_apk
+  [ "${SETTINGS_UPDATER:-1}" = 0 ] && { log "hook: Settings updater entry disabled (SETTINGS_UPDATER=0)"; return 0; }
+  [ -s "$G/gbos86-updater.apk" ] && [ -s "$_su_src" ] || return 0
+  cmp -s "$_su_src" "$_su_dir/$_su_apk" && { log "hook: Settings updater entry in place"; return 0; }
+  if ! { cp "$_su_src" "$_su_dir/$_su_apk.part" 2>/dev/null && mv -f "$_su_dir/$_su_apk.part" "$_su_dir/$_su_apk"; }; then
+    rm -f "$_su_dir/$_su_apk.part" 2>/dev/null
+    if ! { mkdir -p /tmp/vovl && mount --bind "$_su_dir" /tmp/vovl && mount -t tmpfs -o mode=0755 tmpfs "$_su_dir"; }; then
+      log "hook: Settings updater entry NOT added (cannot make /vendor/overlay writable)"; return 1
+    fi
+    for _su_f in /tmp/vovl/*; do
+      [ -f "$_su_f" ] || continue
+      touch "$_su_dir/${_su_f##*/}" && mount --bind "$_su_f" "$_su_dir/${_su_f##*/}" \
+        || log "hook: Settings updater entry: could not keep Google's overlay ${_su_f##*/}"
+    done
+    cp "$_su_src" "$_su_dir/$_su_apk" || { log "hook: Settings updater entry NOT added (copy failed)"; return 1; }
+  fi
+  chmod 0644 "$_su_dir/$_su_apk"
+  log "hook: Settings updater entry added (Settings > System > Software update > gbOS86 updates; $_su_apk in /vendor/overlay)"
+}
+gbos_settings_updater_entry
+
+# Input devices Android should never open (gbos.cfg IGNORE_INPUT_DEVICES="name, name", exact names from
+# /proc/bus/input/devices). A wireless mouse's receiver often has a full keyboard interface ("2.4G Receiver" 3554:fc06
+# on the Latitude 7320 owner's mouse): Gboard then stays in its physical-keyboard mode and shows no on-screen keyboard,
+# whatever show_ime_with_hard_keyboard says (boots 28 and 32, 2026-11-27). Google's /vendor/etc/excluded-input-devices.xml
+# (InputManagerService reads it at start; Google lists "Power Button") gets a copy with the names added, bind-mounted
+# from /dev (initramfs /tmp is gone after switch_root).
+gbos_ignore_input_devices() {
+  [ -n "${IGNORE_INPUT_DEVICES:-}" ] || return 0
+  _ii_dst=${NEWROOT:-/new}/vendor/etc/excluded-input-devices.xml
+  _ii_dir=${GBOS_INPUT_IGNORE_DIR:-/dev/.gbos-input}
+  if [ ! -f "$_ii_dst" ] || ! grep -q '</devices>' "$_ii_dst"; then
+    log "hook: IGNORE_INPUT_DEVICES NOT applied (no $_ii_dst with <devices>)"; return 0
+  fi
+  mkdir -p "$_ii_dir" || { log "hook: IGNORE_INPUT_DEVICES NOT applied (cannot create $_ii_dir)"; return 0; }
+  _ii_new=$_ii_dir/excluded-input-devices.xml
+  _ii_list=
+  printf '%s\n' "$IGNORE_INPUT_DEVICES" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' > "$_ii_dir/names"
+  while IFS= read -r _ii_n; do
+    _ii_list="$_ii_list${_ii_list:+, }\"$(printf '%s' "$_ii_n" | sed 's/"/\\"/g')\""
+  done < "$_ii_dir/names"
+  sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/.*/    <device name="&"\/>/' "$_ii_dir/names" > "$_ii_dir/entries"
+  awk -v f="$_ii_dir/entries" '/<\/devices>/ && !done { while ((getline l < f) > 0) print l; done = 1 } { print }' "$_ii_dst" > "$_ii_new"
+  chmod 0644 "$_ii_new"
+  if mount --bind "$_ii_new" "$_ii_dst"; then
+    log "hook: input devices ignored by Android: $_ii_list"
+  else
+    log "hook: IGNORE_INPUT_DEVICES NOT applied (bind mount failed)"
+  fi
+}
+gbos_ignore_input_devices
+
 gbos_sensor_ueventd
 
 # Google's vendor modules are built for Google's kernel and cannot be loaded by the gbOS86 kernel.
@@ -327,21 +422,44 @@ gbos_configure_boot_debug() {
   # changes, and every new buffer here is a host gbm BO plus a Venus import: about 11 allocations a second while streaming (VM 115,
   # 2026-12-04). It only saves power on phones, so it is off. VENUS_LAYER_CACHING=1 keeps it.
   GBOS_VENUS_PROPS=
-  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LAYER_CACHING:-0}" != 1 ]; then
+  if [ "${GPU_VK:-}" = venus ] && [ "${VENUS_LAYER_CACHING:-0}" != 1 ]; then
     GBOS_VENUS_PROPS='    setprop debug.sf.enable_layer_caching 0'
   fi
-  if [ "${GBOS_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-0}" = 1 ]; then
+  if [ "${GPU_VK:-}" = venus ] && [ "${VENUS_LOGCAT:-0}" = 1 ]; then
     GBOS_LOGCAT_START='    start gbos_logcat'
     GBOS_VENUS_PROPS="$GBOS_VENUS_PROPS
     setprop log.tag.MESA-VIRTIO V
     setprop log.tag.MESA V"
   fi
+  # Tags left out of the logcat files (filterspecs, so logd and the crash buffer still have them): pixel-thermal logs every sensor
+  # read at INFO (10,085 lines, 13% of boot 19's logcat), and keystore2 logs the same RKP/TEE failures (no Trusty here) at ERROR
+  # (940 lines). LOGCAT_FULL=1 in gbos.cfg keeps both.
+  GBOS_LOGCAT_FILTER=' pixel-thermal:W keystore2:F'
+  [ "${LOGCAT_FULL:-0}" = 1 ] && GBOS_LOGCAT_FILTER=
   if [ "${DEBUG_LOGS:-0}" = 1 ]; then
-    GBOS_LOGCAT_START='    start gbos_logcat'
+    GBOS_LOGCAT_START='    start gbos_logcat
+    start gbos_logcat_boot'
     GBOS_DEBUG_DIAGNOSTIC_START='    start gbos_audiodiag
     start gbos_displaydiag
     start gbos_aidiag'
     GBOS_DRM_DEBUG_STOP='    write /sys/module/drm/parameters/debug 0'
+  fi
+}
+
+# App Cast (phone app streaming) attestation capture, default off. APPCAST_DEBUG=1 in gbos.cfg starts
+# gbos_appcast_log (its own filterspec, so GBOS_LOGCAT_FILTER's keystore2:F does not suppress it) and
+# raises the multidevice/attestation tags to VERBOSE, so the certificate-chain failure lands in
+# logs/boot-$N/appcast.txt. See docs/superpowers/specs/2026-12-03-appcast-attestation-design.md.
+gbos_configure_appcast_debug() {
+  GBOS_APPCAST_START=
+  GBOS_APPCAST_PROPS=
+  if [ "${APPCAST_DEBUG:-0}" = 1 ]; then
+    GBOS_APPCAST_START='    start gbos_appcast_log'
+    GBOS_APPCAST_PROPS='    setprop persist.log.tag.MultideviceSync VERBOSE
+    setprop persist.log.tag.Phenotype VERBOSE
+    setprop persist.log.tag.keystore2 VERBOSE
+    setprop persist.log.tag.RemoteProvisioning VERBOSE
+    setprop persist.log.tag.IRPC VERBOSE'
   fi
 }
 
@@ -366,6 +484,83 @@ gbos_latitude_thermal_config() {
     [ -f "$_tc_dst" ] && mount --bind "$_tc_cfg" "$_tc_dst" && _tc_done=$((_tc_done + 1))
   done
   [ "$_tc_done" -gt 0 ] && log "hook: Latitude 7320 thermal config installed ($_tc_done path(s))"
+}
+
+# --- thermal HAL config (tested by tools/test_power.sh) ---
+# Every other machine: the Pixel thermal HAL reads Google's Lapis profile (zones TSR0-TSR4, which do not exist here) or an empty
+# default, so Android knows no temperature at all. Give it the CPU package sensor when the kernel has one (x86_pkg_temp_thermal,
+# loaded by hwdetect.sh's long-modalias match: a thermal zone of type x86_pkg_temp). Report only: every threshold is NAN, so Android
+# never throttles or powers off because of it (Intel CPUs run at 95-100 C under load by design); the CPU's own thermal control stays
+# in charge. Nothing without the zone: the HAL rejects a config whose sensor it cannot find. Ported from itakosu55/gbos-x86-dynabook
+# cba560b. THERMAL= is only for tests.
+gbos_thermal_config() {
+  for _tz in "${THERMAL:-/sys/class/thermal}"/thermal_zone*; do
+    [ "$(cat "$_tz/type" 2>/dev/null)" = x86_pkg_temp ] || continue
+    cat <<'JSON'
+{
+    "Comment": "gbOS86 (usb/hook.sh): CPU package temperature from x86_pkg_temp_thermal, reported only (no thresholds)",
+    "Sensors": [
+        {
+            "Name": "x86_pkg_temp",
+            "Type": "CPU",
+            "HotThreshold": ["NAN", "NAN", "NAN", "NAN", "NAN", "NAN", "NAN"],
+            "Multiplier": 0.001,
+            "Monitor": false
+        }
+    ]
+}
+JSON
+    return 0
+  done
+  return 1
+}
+# --- end thermal HAL config ---
+# $1 = new root. THERMAL_CONFIG=0 in gbos.cfg keeps Google's files. Same two paths as gbos_latitude_thermal_config.
+# (THERMAL_HAL is the other switch: 1 replaces Google's thermal HAL itself, gbos_thermal_hal_select.)
+gbos_generic_thermal_config() {
+  [ "${THERMAL_CONFIG:-1}" = 0 ] && { log "hook: thermal HAL: Google's config kept (THERMAL_CONFIG=0)"; return 0; }
+  if ! gbos_thermal_config > /tmp/thermal_info_config.json; then
+    log "hook: thermal HAL: no x86_pkg_temp thermal zone (zones: $(cat /sys/class/thermal/thermal_zone*/type 2>/dev/null | tr '\n' ' ')), Google's config kept"
+    return 0
+  fi
+  _gt_done=0
+  for _gt_dst in "$1/vendor/etc/thermal/lapis/thermal_info_config.json" "$1/vendor/etc/thermal_info_config.json"; do
+    [ -f "$_gt_dst" ] && mount --bind /tmp/thermal_info_config.json "$_gt_dst" && _gt_done=$((_gt_done + 1))
+  done
+  log "hook: thermal HAL: CPU package sensor x86_pkg_temp, report only ($_gt_done path(s))"
+}
+# Open thermal HAL (thermal/ in the repo, usb/gbos_thermal_hal on the stick), off unless THERMAL_HAL=1 in gbos.cfg. Google's Pixel
+# thermal HAL reads zones that don't exist on a PC and retried thousands of times per boot (HANDOFF.md 2026-12-03). The open
+# one answers from /sys/class/thermal and stays quiet when there is nothing to read. Both register android.hardware.thermal.
+# IThermal/default, so Google's service is switched off by emptying its .rc (gbos_thermal_hal_hide_google). Not a bind over
+# the binary: that .rc service has no seclabel and a stick file has no domain transition, so ours gets an explicit one, as soft_gk does.
+# gbos_thermal_hal_select sets GBOS_THERMAL_HAL_RC (the gbos.rc service block) and leaves it empty when Google's HAL stays.
+gbos_thermal_hal_select() {
+  GBOS_THERMAL_HAL_RC=
+  [ "${THERMAL_HAL:-0}" = 1 ] || { log "hook: thermal HAL: Google's (THERMAL_HAL=0)"; return 0; }
+  if [ ! -x "$G/gbos_thermal_hal" ]; then
+    log "hook: THERMAL_HAL=1 but gbos/gbos_thermal_hal is missing or not executable: Google's thermal HAL stays"
+    return 0
+  fi
+  GBOS_THERMAL_HAL_RC="# Open thermal HAL (thermal/thermal_hal.cpp) in place of Google's vendor.thermal-hal (hidden below).
+service gbos_thermal_hal /postinstall/gbos/gbos_thermal_hal
+    class hal
+    user system
+    group system
+    priority -10
+    seclabel u:r:hal_thermal_default:s0
+    interface aidl android.hardware.thermal.IThermal/default"
+  log "hook: thermal HAL: open gbos_thermal_hal selected (THERMAL_HAL=1)"
+}
+# $1 = new root. Empties Google's thermal-service rc (its service and the property trigger that starts it).
+gbos_thermal_hal_hide_google() {
+  [ -n "${GBOS_THERMAL_HAL_RC:-}" ] || return 0
+  : > /tmp/empty.rc
+  if mount --bind /tmp/empty.rc "$1/vendor/etc/init/android.hardware.thermal-service.pixel.rc"; then
+    log "hook: thermal HAL: Google's android.hardware.thermal-service.pixel not started"
+  else
+    log "hook: thermal HAL: cannot hide Google's thermal-service rc, both HALs will try to register IThermal/default"
+  fi
 }
 
 gbos_configure_kvm_trace() {
@@ -403,7 +598,9 @@ gbos_configure_kvm_trace() {
 # which lacks Vulkan support in Google's image), 1 (force, even on Intel), 0 (never). SYSFS= and NEWROOT= are only for tools/test_gpu_select.sh.
 GBOS_GRALLOC_SHA=d48536951fd0e9643e71a5c8843e90833ce3e212e182782185470e2fbbfad673
 GBOS_LIBGBM_SHA=64a0f2537a5917822cb3f538dc74229e7ccf4ca45a30265bb97f742678ba294e
-GBOS_VKINTEL_SHA=5c687450523ea9ed9e8d4d9cc98ef4fef6c8d592d46db4bf425ad571dc6f7c73
+# vulkan.intel.so is replaced whole (nothing of it is reused), so every Google build's copy is listed: 16833189, 17068098.
+# tools/port_build.py checks these three against a new build (FAIL when the new copy is not listed).
+GBOS_VKINTEL_SHA="5c687450523ea9ed9e8d4d9cc98ef4fef6c8d592d46db4bf425ad571dc6f7c73 1fd3a1230c4bbd3815d958d305548b7dd2d74f6ad84e7dfa6f96819352dfa5b3"
 # "cardN driver" per DRM card (connectors like card0-eDP-1 are skipped); driver "none" = no driver bound.
 gbos_gpu_cards() {
   for c in ${SYSFS:-/sys}/class/drm/card*; do
@@ -473,7 +670,7 @@ gbos_gpu_decide() {
         return 0
       else
         GPU_SW=1
-        log "hook: software rendering: on (auto; Intel GPU driver $intel bound, but Gen <= 8 lacks Vulkan in image; using SwiftShader)"
+        log "hook: software rendering: on (auto; Intel GPU driver $intel bound, but Gen <= 8 lacks Vulkan in image; hasvk or SwiftShader)"
         return 0
       fi
     fi
@@ -500,7 +697,7 @@ gbos_gpu_decide() {
 # Bind patched/$2 over $3 when it exists and $3 is the exact original ($4 = its sha256). $1 = what it is, for the log.
 gbos_gpu_bind() {
   if [ ! -f "$G/patched/$2" ]; then log "hook: software rendering: gbos/patched/$2 missing ($1 not replaced; stick too old?)"; return 1; fi
-  if [ "$(sha256sum "$3" | cut -d' ' -f1)" != "$4" ]; then log "hook: software rendering: $1 NOT replaced (unexpected original, new Google build?)"; return 1; fi
+  case " $4 " in *" $(sha256sum "$3" | cut -d' ' -f1) "*) ;; *) false;; esac || { log "hook: software rendering: $1 NOT replaced (unexpected original, new Google build?)"; return 1; }
   mount --bind "$G/patched/$2" "$3" && log "hook: software rendering: $1 replaced" || { log "hook: software rendering: $1 bind FAILED"; return 1; }
 }
 # virtio-gpu with 3D, blob resources and host-visible memory (PVE: vga virtio-gl + -global virtio-vga-gl.blob=true,venus=true,hostmem=...,
@@ -509,16 +706,17 @@ gbos_virtio_3d() {
   ls -d ${SYSFS:-/sys}/bus/virtio/drivers/virtio_gpu/virtio[0-9]* >/dev/null 2>&1 || return 1
   ${DMESG:-dmesg} 2>/dev/null | grep '\[drm\] features:' | grep -q '+virgl.*+resource_blob.*+host_visible'
 }
-# radv, venus or swiftshader: which Vulkan driver to use (GPU_VULKAN=radv|venus|swiftshader forces one; auto = RADV when the stick has it and
-# amdgpu is bound, Venus (tools/venus-android/build.sh: Vulkan run by the VM host's GPU) when the stick has it and virtio-gpu has 3D + blob).
+# radv, venus, hasvk or swiftshader: which Vulkan driver to use (GPU_VULKAN=radv|venus|hasvk|swiftshader forces one). auto = RADV when the stick has
+# it and amdgpu is bound; hasvk (Mesa's Vulkan driver for Intel Gen 7/7.5/8: Haswell, Broadwell; tools/radv-android/build.sh with
+# VK=intel_hasvk) when the stick has it and i915 drives an Intel GPU older than Gen 9; Venus
+# (tools/venus-android/build.sh: Vulkan run by the VM host's GPU) when the stick has it and virtio-gpu has 3D + blob; otherwise SwiftShader.
 gbos_gpu_vulkan() {
   case "${GPU_VULKAN:-auto}" in
-    swiftshader) echo swiftshader; return 0;;
-    radv) echo radv; return 0;;
-    venus) echo venus; return 0;;
+    swiftshader|radv|venus|hasvk) echo "$GPU_VULKAN"; return 0;;
   esac
   if [ -f "$G/patched/vulkan.radv.so" ] && gbos_gpu_cards | grep -q ' amdgpu$'; then echo radv
   elif [ -f "$G/patched/vulkan.venus.so" ] && gbos_virtio_3d; then echo venus
+  elif [ -f "$G/patched/vulkan.hasvk.so" ] && gbos_gpu_cards | grep -q ' i915$' && ! gbos_gpu_intel_has_vulkan i915; then echo hasvk
   else echo swiftshader; fi
 }
 # (a) gralloc: minigbm gets a backend for DRM driver "amdgpu" (linear dumb buffers); libgbm (camera/codec HALs) likewise.
@@ -527,12 +725,18 @@ gbos_gpu_enable() {
   V=${NEWROOT:-/new}/vendor
   gbos_gpu_bind "gralloc (libminigbm_gralloc, amdgpu backend)" libminigbm_gralloc.amdgpu.so $V/lib64/libminigbm_gralloc.so $GBOS_GRALLOC_SHA || GPU_SW=0
   gbos_gpu_bind "libgbm (amdgpu backend)" libgbm.amdgpu.so $V/lib64/libgbm.so $GBOS_LIBGBM_SHA
-  # RADV (Mesa's AMD Vulkan driver, tools/radv-android/build.sh) when it is on the stick and an amdgpu card is bound; otherwise (or when it
-  # cannot be bound) SwiftShader. GPU_VULKAN in gbos.cfg: auto (default), radv, swiftshader.
-  GBOS_VK=$(gbos_gpu_vulkan)
-  if [ "$GBOS_VK" = radv ] && gbos_gpu_bind "Vulkan driver (RADV, AMD GPU)" vulkan.radv.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA; then :
-  elif [ "$GBOS_VK" = venus ] && gbos_gpu_bind "Vulkan driver (Venus, VM host GPU)" vulkan.venus.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA; then :
-  else gbos_gpu_bind "Vulkan driver (SwiftShader, CPU)" vulkan.swiftshader.so $V/lib64/hw/vulkan.intel.so $GBOS_VKINTEL_SHA || GPU_SW=0
+  # RADV, Venus or hasvk (Mesa, real GPU; see gbos_gpu_vulkan) when chosen and bindable; otherwise SwiftShader. GPU_VK says which one draws
+  # (the CPU stays on Google's power default unless it is SwiftShader; only SwiftShader counts as software rendering for the UI:
+  # ro.gbos.software_rendering below, optimize.sh turns the animations off only then; issue 53). GPU_VULKAN in gbos.cfg: auto
+  # (default), radv, venus, hasvk, swiftshader.
+  GPU_VK=
+  case "$(gbos_gpu_vulkan)" in
+    radv) gbos_gpu_bind "Vulkan driver (RADV, AMD GPU)" vulkan.radv.so $V/lib64/hw/vulkan.intel.so "$GBOS_VKINTEL_SHA" && GPU_VK=radv;;
+    venus) gbos_gpu_bind "Vulkan driver (Venus, VM host GPU)" vulkan.venus.so $V/lib64/hw/vulkan.intel.so "$GBOS_VKINTEL_SHA" && GPU_VK=venus;;
+    hasvk) gbos_gpu_bind "Vulkan driver (hasvk, Intel Gen 7.5/8 GPU)" vulkan.hasvk.so $V/lib64/hw/vulkan.intel.so "$GBOS_VKINTEL_SHA" && GPU_VK=hasvk;;
+  esac
+  if [ -z "$GPU_VK" ]; then
+    gbos_gpu_bind "Vulkan driver (SwiftShader, CPU)" vulkan.swiftshader.so $V/lib64/hw/vulkan.intel.so "$GBOS_VKINTEL_SHA" && GPU_VK=swiftshader || GPU_SW=0
   fi
 }
 # --- end software rendering ---
@@ -555,6 +759,13 @@ gbos_virtio_gpu_xbgr() {
   done
 }
 gbos_virtio_gpu_xbgr
+
+# CPU governor/EPP after boot (gbos_cpu_power in optimize.sh, CPURC below): "performance" only when the CPU draws every frame or
+# CPU_PERFORMANCE=1 in gbos.cfg; otherwise Google's powertool default. ro.gbos.cpu_performance=1 (vendor build.prop) tells optimize.sh.
+CPUPERF=0
+# (hasvk: the Intel GPU draws, so Google's default stays)
+if { [ "$GPU_SW" = 1 ] && [ "${GPU_VK:-}" != hasvk ]; } || [ "${CPU_PERFORMANCE:-0}" = 1 ]; then CPUPERF=1; fi
+log "hook: CPU after boot: $([ $CPUPERF = 1 ] && echo "performance (software rendering=${GPU_SW:-0}, CPU_PERFORMANCE=${CPU_PERFORMANCE:-0})" || echo "Google's powertool default")"
 
 # Set up DRM device nodes cleanly before switch_root
 gbos_drm_setup() {
@@ -589,7 +800,8 @@ gbos_drm_setup() {
 }
 gbos_drm_setup
 
-# Maximize CPU governor early to prevent throttling during init and software rendering
+# Full CPU speed while Android boots, on every machine. Only for the boot: at boot_completed gbos.rc hands the CPUs back to Google's
+# powertool (optimize.sh cpu balanced, see gbos_cpu_power there), except in software rendering or with CPU_PERFORMANCE=1 in gbos.cfg.
 # (A VM has no cpufreq: the unmatched glob stays literal and the failed redirect would print on the console, so test first.)
 for _g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
   [ -e "$_g" ] && { echo performance > "$_g"; } 2>/dev/null || true
@@ -663,7 +875,76 @@ if grep -m1 -qw hypervisor ${CPUINFO:-/proc/cpuinfo} && [ "${VM_INPUT:-1}" != 0 
   log "hook: VM: console input bridge gbos_vminput queued (VM_INPUT=0 disables)"
 fi
 
+# --- power button ---
+# POWER_BUTTON in gbos.cfg: what a short press of the power button does while the screen is on. Google's desktop policy
+# (config_shortPressOnPowerBehavior=6 in /product/overlay/FrameworkDesktopOverlay.apk) locks on the first press and turns the
+# screen off only on the second (Latitude 7320 boot 11, 2026-12-02). PhoneWindowManager reads Settings.Global
+# power_button_short_press before that resource, so no overlay is needed: 1 = go to sleep at once.
+#   sleep  screen off on the first press          lock  Google's behaviour (the setting is removed)
+#   auto   (default) sleep on the Latitude 7320 Detachable (a tablet: one press should turn it off), Google's elsewhere (untouched)
+# Prints the settings command for the gbos_powerbtn service, or nothing.
+gbos_power_button_cmd() { # $1 = POWER_BUTTON, $2 = sysfs root (tests)
+  _pb=$1
+  if [ "$_pb" = auto ]; then
+    [ "$(cat "${2:-/sys}/class/dmi/id/product_name" 2>/dev/null)" = "Latitude 7320 Detachable" ] && _pb=sleep || return 0
+  fi
+  case "$_pb" in
+    sleep) echo "settings put global power_button_short_press 1" ;;
+    lock) echo "settings delete global power_button_short_press" ;;
+    *) log "hook: POWER_BUTTON=$_pb ignored (auto, sleep or lock)" ;;
+  esac
+}
+# --- end power button ---
+
+# --- charge limit ---
+# CHARGE_LIMIT in gbos.cfg (idea from mateusseiboth/android_device_pc_x86_64, power/ChargeLimit.cpp): stop charging at N % (50-100)
+# through the kernel's charge_control_end_threshold (dell-laptop, thinkpad_acpi, asus-wmi, huawei-wmi, lg-laptop, system76, msi-ec...),
+# starting again 5 % lower where the firmware has a start threshold. Google's charge-control HAL is disabled here, so nothing else sets
+# it. Dell: the thresholds only count in its "Custom" charge mode, so that mode is selected; 100 selects "Standard" again. The firmware
+# keeps the values (Windows sees them too); unset = leave the firmware alone. Log: stage0-dmesg.txt "hook: charge limit".
+gbos_charge_limit_apply() { # $1 = limit, $2 = power_supply dir; prints how many batteries took it
+  _cl_n=0
+  for _cl_b in "$2"/*; do
+    [ "$(cat "$_cl_b/type" 2>/dev/null)" = Battery ] || continue
+    [ -e "$_cl_b/charge_control_end_threshold" ] || continue
+    _cl_t=$_cl_b/charge_types
+    if [ "$1" = 100 ]; then
+      grep -qw Standard "$_cl_t" 2>/dev/null && echo Standard > "$_cl_t" 2>/dev/null
+      echo 100 > "$_cl_b/charge_control_end_threshold" 2>/dev/null
+    else
+      # Start, end, start again: each firmware wants start below end, and the order that works depends on the old values.
+      _cl_s=$_cl_b/charge_control_start_threshold
+      [ -e "$_cl_s" ] && echo $(($1 - 5)) > "$_cl_s" 2>/dev/null
+      echo "$1" > "$_cl_b/charge_control_end_threshold" 2>/dev/null
+      [ -e "$_cl_s" ] && echo $(($1 - 5)) > "$_cl_s" 2>/dev/null
+      grep -qw Custom "$_cl_t" 2>/dev/null && echo Custom > "$_cl_t" 2>/dev/null
+    fi
+    log "hook: charge limit ${_cl_b##*/}: end $(cat "$_cl_b/charge_control_end_threshold" 2>/dev/null)%, start $(cat "$_cl_b/charge_control_start_threshold" 2>/dev/null || echo -)%, mode $(cat "$_cl_t" 2>/dev/null || echo -) (CHARGE_LIMIT=$1)"
+    _cl_n=$((_cl_n + 1))
+  done
+  echo $_cl_n
+}
+gbos_charge_limit() { # $1 = CHARGE_LIMIT, $2 = power_supply dir (tests), $3 = seconds to wait for the vendor driver
+  _cl_ps=${2:-/sys/class/power_supply}
+  [ -n "$1" ] || return 0
+  case "$1" in *[!0-9]*) log "hook: charge limit: CHARGE_LIMIT=$1 ignored (a number from 50 to 100)"; return 0;; esac
+  if [ "$1" -lt 50 ] || [ "$1" -gt 100 ]; then log "hook: charge limit: CHARGE_LIMIT=$1 ignored (a number from 50 to 100)"; return 0; fi
+  [ "$(gbos_charge_limit_apply "$1" "$_cl_ps")" -gt 0 ] && return 0
+  # The vendor driver (dell_laptop, thinkpad_acpi...) adds the threshold when it binds; coldplug may still be loading it.
+  (
+    _cl_w=${3:-20}
+    while [ "$_cl_w" -gt 0 ]; do
+      sleep 1; _cl_w=$((_cl_w - 1))
+      [ "$(gbos_charge_limit_apply "$1" "$_cl_ps")" -gt 0 ] && exit 0
+    done
+    log "hook: charge limit: no battery with charge_control_end_threshold (this laptop's driver has no charge limit)"
+  ) &
+}
+# --- end charge limit ---
+gbos_charge_limit "${CHARGE_LIMIT:-}"
+
 gbos_configure_boot_debug
+gbos_configure_appcast_debug
 gbos_configure_kvm_trace
 if [ "${DEBUG_LOGS:-0}" = 1 ]; then
   # KMS-only diagnostics during initial modesets; disabled again at boot_completed.
@@ -679,7 +960,10 @@ fi
 if [ -f $G/bootdisk.img ]; then
   _bdi=$G/bootdisk.img
   [ "${BOOTDISK_RAM:-1}" != 0 ] && mkdir -p /tmp && cp $G/bootdisk.img /tmp/bootdisk.img 2>/dev/null && _bdi=/tmp/bootdisk.img
-  losetup -P /dev/loop6 $_bdi; sleep 1; mdev -s
+  # The partitions appear within milliseconds; a fixed "sleep 1" cost a full second every boot (NVMe boot 30). At most 2 s.
+  losetup -P /dev/loop6 $_bdi
+  _w=0; while [ ! -e /sys/class/block/loop6p3 ] && [ $_w -lt 40 ]; do sleep 0.05; _w=$((_w+1)); done
+  mdev -s
   mknod -m 600 /dev/block/loop6 b 7 6 2>/dev/null
   i=1
   for n in misc vbmeta_a vbmeta_b; do
@@ -693,31 +977,73 @@ if [ -f $G/bootdisk.img ]; then
   log "hook: bootdisk on loop6 ($_bdi): $(ls /sys/class/block | grep loop6p | tr '\n' ' ')"
 fi
 
-# Mask SetupWizard APK directories so Android skips initial setup and launches Desktop directly
-mkdir -p /tmp/empty_suw
-for suw_dir in /new/product/priv-app/*SetupWizard* /new/system_ext/priv-app/*SetupWizard* /new/product/priv-app/*setupwizard* /new/system_ext/priv-app/*setupwizard*; do
-  if [ -d "$suw_dir" ]; then
-    mount --bind /tmp/empty_suw "$suw_dir" && log "hook: masked $suw_dir with empty dir"
-  fi
-done
+# SKIP_SETUP in gbos.cfg: 1 (the default) masks the SetupWizard APK directories so Android skips initial setup and launches Desktop directly
+# (no Google account is added, so features that need one, such as phone pairing, stay off); 0 runs Google's
+# SetupWizard. The masking was made unconditional in 9ab314c, which left SKIP_SETUP=0 without any effect; restored here.
+# A gbos.cfg without the line keeps the old behaviour (skip), and gbos.cfg ships SKIP_SETUP=1.
+if [ "${SKIP_SETUP:-1}" != 0 ]; then
+  mkdir -p /tmp/empty_suw
+  for suw_dir in /new/product/priv-app/*SetupWizard* /new/system_ext/priv-app/*SetupWizard* /new/product/priv-app/*setupwizard* /new/system_ext/priv-app/*setupwizard*; do
+    if [ -d "$suw_dir" ]; then
+      mount --bind /tmp/empty_suw "$suw_dir" && log "hook: masked $suw_dir with empty dir"
+    fi
+  done
+else
+  log "hook: SKIP_SETUP=0, Google's SetupWizard runs"
+fi
+
+# BLOCK_OTA in gbos.cfg (default 1): the OTA payload hosts resolve to nothing. A system update can never be installed here (no A/B
+# partitions), and the SetupWizard's "System update" step otherwise loops on the download (issue 24). The check-in host
+# (android.googleapis.com) is not touched, so sign-in and Play Services keep working. Bionic reads /system/etc/hosts, so a copy with
+# the extra lines is bind-mounted over it. BLOCK_OTA=0 leaves the hosts file alone. Host list: Google's Android Enterprise network
+# requirements (ota.googlezip.net and the ota-cacheN caches). On Google build 16833189 Play services' SystemUpdate found a package on
+# ota.googlezip.net and retried it (payload metadata only; update_engine refused it), 8 times in a 2-minute boot (7320, 2026-12-04).
+if [ "${BLOCK_OTA:-1}" != 0 ] && [ -f /new/system/etc/hosts ]; then
+  { cat /new/system/etc/hosts
+    for _h in ota.googlezip.net ota-cache1.googlezip.net ota-cache2.googlezip.net ota-cache3.googlezip.net; do
+      echo "0.0.0.0 $_h"; echo ":: $_h"
+    done; } > /tmp/gbos_hosts
+  chmod 644 /tmp/gbos_hosts
+  mount --bind /tmp/gbos_hosts /new/system/etc/hosts && log "hook: OTA hosts blocked (BLOCK_OTA=0 in gbos.cfg to allow)" || log "hook: OTA hosts block failed"
+fi
 
 # Fake crossystem (no ChromeOS firmware on this laptop)
 [ -f $G/crossystem ] && mount --bind $G/crossystem /new/vendor/bin/crossystem && log "hook: crossystem faked"
 
-# Latitude 7320 Detachable tablet mode (usb/tablet_mode.sh, log logs/boot-N/tablet-mode.txt): on-screen keyboard when the
-# cover is detached (TABLET_KEYBOARD=ime|unbind|0) and, with the rotation trial selected, keeps
-# fixed-to-user-rotation disabled through Google's LaptopController resets. TABLET_MODE=0 turns the helper off.
+# Tablet mode (usb/tablet_mode.sh, log logs/boot-N/tablet-mode.txt): on-screen keyboard while the keyboard is folded away or
+# detached (TABLET_KEYBOARD=ime|unbind|0), on the Latitude 7320 Detachable and on any convertible, detachable or tablet: DMI
+# chassis type 30/31/32, or an input device with SW_TABLET_MODE (thinkpad_acpi "ThinkPad Extra Buttons" on the ThinkPad X380
+# Yoga, intel_hid/intel_vbtn switches). The EC keyboard stays an input device in tablet mode, so Android would hide the
+# on-screen keyboard (Googlebook's own DesktopDeviceStateProvider also reacts to SW_TABLET_MODE). On a tablet/detachable without a
+# switch (Panasonic FZ-G2) tablet_mode.sh takes "no keyboard attached besides the EC's i8042 one" as tablet mode. TABLET_POINTER=unbind|0: detach
+# the PS/2 touchpad/TrackPoint (psmouse) in tablet mode, which Android leaves on, pointer included (default unbind on a DMI
+# convertible, 0 on a notebook found only through its switch; never without a touchscreen).
+# TABLET_EXT_KEYBOARD=desktop|0: desktop mode while the cover is off and a USB/Bluetooth keyboard is typed on.
+# With the Latitude rotation trial selected it also keeps fixed-to-user-rotation disabled through Google's
+# LaptopController resets. TABLET_MODE=0 turns the helper off.
 # ROTATION_OVERRIDE=1 additionally sets config.override_forced_orient (read only by DisplayRotation.configure in
 # services.jar: "default" then stops meaning fixed on a PC, for every display, external monitors included).
+gbos_tablet_capable() { # $1 = sysfs root; prints why, returns 1 on a plain laptop or desktop
+  if [ "$(cat "$1/class/dmi/id/sys_vendor" 2>/dev/null)" = "Dell Inc." ] &&
+     [ "$(cat "$1/class/dmi/id/product_name" 2>/dev/null)" = "Latitude 7320 Detachable" ]; then
+    echo "Latitude 7320 Detachable"; return 0
+  fi
+  _tc=$(cat "$1/class/dmi/id/chassis_type" 2>/dev/null)
+  case "$_tc" in 30|31|32) echo "chassis type $_tc"; return 0 ;; esac
+  # capabilities/sw is a hex bitmap (words separated by spaces); SW_TABLET_MODE is bit 1 of the last word.
+  for _tf in "$1"/class/input/input*/capabilities/sw; do
+    [ -f "$_tf" ] || continue
+    _tw=$(cat "$_tf" 2>/dev/null); _tw=${_tw##* }
+    case "$_tw" in *[2367abefABEF]) echo "SW_TABLET_MODE on $(cat "${_tf%/capabilities/sw}/name" 2>/dev/null)"; return 0 ;; esac
+  done
+  return 1
+}
 gbos_tablet_mode_config() {
   GBOS_TABLET_MODE_START=
   GBOS_TABLET_MODE_SERVICE=
   GBOS_ROTATION_OVERRIDE_PROP=
   _tm_sys=${SYSFS:-/sys}
-  if [ "$(cat "$_tm_sys/class/dmi/id/sys_vendor" 2>/dev/null)" != "Dell Inc." ] ||
-     [ "$(cat "$_tm_sys/class/dmi/id/product_name" 2>/dev/null)" != "Latitude 7320 Detachable" ]; then
-    return 0
-  fi
+  _tm_why=$(gbos_tablet_capable "$_tm_sys") || return 0
   if [ "${TABLET_MODE:-1}" = 0 ]; then
     log "hook: tablet mode helper disabled (TABLET_MODE=0)"
     return 0
@@ -730,19 +1056,32 @@ gbos_tablet_mode_config() {
     ime|unbind|0) _tm_kbd=${TABLET_KEYBOARD:-ime} ;;
     *) log "hook: TABLET_KEYBOARD=$TABLET_KEYBOARD unknown, using ime"; _tm_kbd=ime ;;
   esac
+  # Default: detach the PS/2 touchpad only on a machine that is a convertible by DMI (or the Latitude). A plain notebook found
+  # only through its SW_TABLET_MODE switch may have firmware that reports tablet mode by mistake; there it stays on unless
+  # TABLET_POINTER=unbind is set. tablet_mode.sh also never detaches it without a touchscreen.
+  case "$_tm_why" in SW_TABLET_MODE*) _tm_ptr_def=0 ;; *) _tm_ptr_def=unbind ;; esac
+  case "${TABLET_POINTER:-}" in
+    unbind|0) _tm_ptr=$TABLET_POINTER ;;
+    "") _tm_ptr=$_tm_ptr_def ;;
+    *) log "hook: TABLET_POINTER=$TABLET_POINTER unknown, using $_tm_ptr_def"; _tm_ptr=$_tm_ptr_def ;;
+  esac
+  case "${TABLET_EXT_KEYBOARD:-desktop}" in
+    desktop|0) _tm_ext=${TABLET_EXT_KEYBOARD:-desktop} ;;
+    *) log "hook: TABLET_EXT_KEYBOARD=$TABLET_EXT_KEYBOARD unknown, using desktop"; _tm_ext=desktop ;;
+  esac
   _tm_rot=0
   [ "${GBOS_SENSOR_ROTATION_POLICY_SELECTED:-0}" = 1 ] && _tm_rot=1
   if [ "$_tm_rot" = 1 ] && [ "${ROTATION_OVERRIDE:-0}" = 1 ]; then
     GBOS_ROTATION_OVERRIDE_PROP="    setprop config.override_forced_orient true"
   fi
   GBOS_TABLET_MODE_START="    start gbos_tablet_mode"
-  GBOS_TABLET_MODE_SERVICE="service gbos_tablet_mode /system/bin/sh /postinstall/gbos/tablet_mode.sh /postinstall/gbos/logs/boot-$N/tablet-mode.txt $_tm_rot $_tm_kbd
+  GBOS_TABLET_MODE_SERVICE="service gbos_tablet_mode /system/bin/sh /postinstall/gbos/tablet_mode.sh /postinstall/gbos/logs/boot-$N/tablet-mode.txt $_tm_rot $_tm_kbd $_tm_ptr $_tm_ext
     user root
     group root input
     seclabel u:r:shell:s0
     oneshot
     disabled"
-  log "hook: tablet mode helper queued (rotation=$_tm_rot keyboard=$_tm_kbd override_forced_orient=${ROTATION_OVERRIDE:-0})"
+  log "hook: tablet mode helper queued ($_tm_why; rotation=$_tm_rot keyboard=$_tm_kbd pointer=$_tm_ptr external_keyboard=$_tm_ext override_forced_orient=${ROTATION_OVERRIDE:-0})"
 }
 
 # System updater (usb/sysupdate.sh, docs/system-update.md). Two optional parts of gbos.rc:
@@ -789,6 +1128,78 @@ on property:sys.gbos86.sysupdate=*
     start gbos_updater_install"
     log "hook: sysupdate: updater app service queued (gbos86-updater.apk)"
   fi
+}
+
+# Qualcomm ath11k_pci (e.g. QCA6390 on Dell XPS 13 9310): Google's wpa_supplicant config forces aggressive
+# roaming (android_force_roaming_enabled=1) and periodic bgscan, while Android's ClientModeImpl and s2idle
+# resume re-enable 802.11 power save and PCIe ASPM L1 substates, causing DISASSOC_LOW_ACK, 4WAY_HANDSHAKE_TIMEOUT,
+# and htt event stalls. Tune only when ath11k_pci is loaded.
+gbos_ath11k_wifi_tuning() {
+  _aw_root=${NEWROOT:-/new}
+  _aw_pm=${GBOS_PROC_MODULES:-/proc/modules}
+  _aw_tmp=${GBOS_TMP:-/tmp}
+  _aw_pci=${GBOS_SYS_PCI:-/sys/bus/pci}/drivers/ath11k_pci
+  GBOS_ATH11K_PS_RC=
+  grep -q '^ath11k_pci ' "$_aw_pm" 2>/dev/null || return 0
+  for _aw_d in "$_aw_pci"/*; do
+    [ -d "$_aw_d/link" ] || continue
+    echo on > "$_aw_d/power/control" 2>/dev/null || true
+    for _aw_l in l1_aspm l1_1_aspm l1_2_aspm l1_1_pcipm l1_2_pcipm; do
+      [ -w "$_aw_d/link/$_aw_l" ] && echo 0 > "$_aw_d/link/$_aw_l" 2>/dev/null || true
+    done
+    log "hook: ath11k_pci: disabled PCIe ASPM L1 substates and runtime PM on ${_aw_d##*/}"
+  done
+  _aw_conf=$_aw_root/vendor/etc/wifi/wpa_supplicant.conf
+  if [ -f "$_aw_conf" ]; then
+    sed -e 's/^android_force_roaming_enabled=1$/android_force_roaming_enabled=0/' \
+        -e 's/^bgscan_enabled=1$/bgscan_enabled=0/' "$_aw_conf" > "$_aw_tmp/wpa_supplicant.conf" \
+      && mount --bind "$_aw_tmp/wpa_supplicant.conf" "$_aw_conf" \
+      && log "hook: ath11k_pci: disabled forced roaming and bgscan in wpa_supplicant.conf"
+  fi
+  _aw_ovl=$_aw_root/vendor/etc/wifi/wpa_supplicant_overlay.conf
+  if [ -f "$_aw_ovl" ]; then
+    grep -v '^bgscan=' "$_aw_ovl" > "$_aw_tmp/wpa_supplicant_overlay.conf" \
+      && mount --bind "$_aw_tmp/wpa_supplicant_overlay.conf" "$_aw_ovl" \
+      && log "hook: ath11k_pci: removed bgscan from wpa_supplicant_overlay.conf"
+  fi
+  _aw_reg=
+  case "${WIFI_COUNTRY:-}" in
+    [A-Z][A-Z]) _aw_reg="/vendor/bin/iw reg set $WIFI_COUNTRY; " ;;
+  esac
+  _aw_cmd="/system/bin/sh -c \"${_aw_reg}/vendor/bin/iw dev wlan0 set power_save off 2>/dev/null; while true; do sleep 15; /vendor/bin/iw dev wlan0 get power_save 2>/dev/null | grep -q 'Power save: on' && /vendor/bin/iw dev wlan0 set power_save off 2>/dev/null; done\""
+  GBOS_ATH11K_PS_RC="service gbos_ath11k_ps $_aw_cmd
+    user root
+    group root net_admin
+    seclabel u:r:shell:s0
+    disabled
+
+on property:init.svc.wpa_supplicant=running
+    start gbos_ath11k_ps
+
+on property:init.svc.wpa_supplicant_mainline=running
+    start gbos_ath11k_ps
+
+on property:sys.boot_completed=1
+    exec_background - root root -- /system/bin/settings put global wifi_scan_always_enabled 0"
+}
+
+# Bundled third-party APKs (gbos/apps/*.apk, usb/apps_install.sh): install them with pm at boot_completed when the
+# folder holds any apk. Root init service (explicit seclabel; init refuses a service without one), oneshot/disabled,
+# started from the on property:sys.boot_completed=1 block below. No "$" in these .rc lines (init reads it as a property).
+gbos_apps_rc() {
+  GBOS_APPS_RC=; GBOS_APPS_START=
+  [ -f "$G/apps_install.sh" ] || return 0
+  set -- "$G/apps"/*.apk
+  [ -e "$1" ] || return 0
+  GBOS_APPS_RC="service gbos_apps_install /postinstall/busybox sh /postinstall/gbos/apps_install.sh /postinstall/gbos $N
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+"
+  GBOS_APPS_START="    start gbos_apps_install"
+  log "hook: bundled apps install service queued ($(ls "$G/apps"/*.apk 2>/dev/null | wc -l | tr -d ' ') apk)"
 }
 
 # Logcat to the stick: expose the USB volume inside Android at /postinstall, and overlay
@@ -908,6 +1319,9 @@ if [ -f /tmp/sysinit/gscutil.rc ]; then
 fi
   rm -f /tmp/sysinit/gscd.rc   # gscd needs Google's security chip (/dev/tpm0); it only crash-loops here
   rm -f /tmp/sysinit/timberslide.rc # timberslide needs ChromeOS EC (/dev/cros_ec); crash-loops on generic PCs
+  # check_tpm_clear asks Google's security chip (gscutil/gscd, removed above) whether the TPM was cleared: it always fails here
+  # ("HostGscdBusBinderInterfaceUnavailable", exit 76) after 5 s, every boot (Latitude 7320 boot 51), and the TPM is Windows' anyway.
+  rm -f /tmp/sysinit/check_tpm_clear.rc
   rm -f /tmp/sysinit/udsattestation.rc # udsattestation needs Titan C security chip; loops on generic PCs
   rm -f /tmp/sysinit/mmd.rc            # disable mmd & 24GB zram/8GB disk swap on pendrive
   # RESOLUTION in gbos.cfg: logical display size (e.g. 2400x1350) that SurfaceFlinger renders at and the
@@ -920,6 +1334,13 @@ fi
   # The Trusty security VM never answers here (software KeyMint/Gatekeeper replace it) but spins one CPU core at 100%: stopped once
   # booted. TRUSTY_VM=1 in gbos.cfg keeps it running (for debugging).
   if [ "${TRUSTY_VM:-0}" = 1 ]; then TRUSTYSTOP="# gbos: Trusty VM kept (TRUSTY_VM=1)"; else TRUSTYSTOP="stop trusty_security_protected_vm_launcher"; fi
+  # gbos_skip_setup marks setup as done (user_setup_complete, device_provisioned, ro.setupwizard.mode=DISABLED): only with SKIP_SETUP=1.
+  if [ "${SKIP_SETUP:-1}" != 0 ]; then SKIPSETUP_START="    start gbos_skip_setup"; else SKIPSETUP_START="    # gbos: SetupWizard runs (SKIP_SETUP=0)"; fi
+  # CPU governor/EPP after boot (gbos_cpu_power in optimize.sh): with a hardware GPU, undo the boot-time "performance" at
+  # boot_completed. exec, so it is done before powertool's own boot_completed exec (vendor rc), which then sets Google's default.
+  # Software rendering or CPU_PERFORMANCE=1: kept at "performance" (optimize.sh re-applies it after powertool).
+  if [ "${CPUPERF:-0}" = 1 ]; then CPURC="# gbos: CPU kept at performance (software rendering or CPU_PERFORMANCE=1), see optimize.sh"
+  else CPURC="exec u:r:shell:s0 root root -- /system/bin/sh /postinstall/gbos/optimize.sh cpu balanced"; fi
   # The Surface sleep guard is a daemon and must not be restarted on other laptops. The Latitude camera bridge is opt-in.
   if grep -qi 'Surface' /sys/class/dmi/id/product_name 2>/dev/null; then
     SURFACESTART="start gbos_camera
@@ -929,6 +1350,13 @@ fi
     SURFACESTART="start gbos_camera"
   else
     SURFACESTART="# gbos: no DMI-approved camera bridge or Surface sleep guard"
+  fi
+  # IPTSD creates a virtual device with INPUT_PROP_DIRECT. Give Android an explicit built-in touchscreen
+  # IDC before InputReader starts; init's copy builtin rejects files sourced from the stick's vfat mount.
+  GBOS_IPTS_IDC_START=
+  if grep -q 'Name="IPTS 1B96:0979 Touchscreen"' /proc/bus/input/devices 2>/dev/null; then
+    GBOS_IPTS_IDC_START="    start gbos_surface_laptop1_touch_idc"
+    log "hook: Surface Laptop 1 IPTS touchscreen detected; Android touchscreen IDC queued"
   fi
   IDCRC=
   if [ "${TOUCHPAD_FLICK:-1}" != 0 ]; then
@@ -978,8 +1406,35 @@ fi
   if [ "${GBOS_SENSOR_HAL_SELECTED:-0}" = 1 ] && [ -f "$G/sensor_trial_diag.sh" ]; then
     GBOS_SENSOR_TRIAL_START="    start gbos_sensor_trial"
   fi
+  # usb/sleepdiag.sh, log logs/boot-N/sleep.txt: what holds the system awake after a screen-off. Default = DEBUG_LOGS
+  # (a diagnostic stick), SLEEP_DIAG=1 forces it on, SLEEP_DIAG=0 off.
+  GBOS_SLEEPDIAG_START=
+  if [ "${SLEEP_DIAG:-${DEBUG_LOGS:-0}}" = 1 ] && [ -f "$G/sleepdiag.sh" ]; then
+    GBOS_SLEEPDIAG_START="    start gbos_sleepdiag"
+    log "hook: sleep diagnostics queued (sleep.txt)"
+  fi
+  # Button key log (gbos_keylog in hwdetect.sh, logs/boot-N/keys.txt): button devices and power/volume/mute keys only. KEY_LOG=0 = off.
+  GBOS_KEYLOG_START=
+  if [ "${KEY_LOG:-1}" != 0 ] && [ -f "$G/hwdetect.sh" ]; then
+    GBOS_KEYLOG_START="    start gbos_keylog"
+  fi
+  GBOS_POWERBTN_CMD=$(gbos_power_button_cmd "${POWER_BUTTON:-auto}")
+  GBOS_POWERBTN_START=
+  if [ -n "$GBOS_POWERBTN_CMD" ]; then
+    GBOS_POWERBTN_START="    start gbos_powerbtn"
+    log "hook: power button: $GBOS_POWERBTN_CMD (POWER_BUTTON=${POWER_BUTTON:-auto})"
+  fi
+  # usb/phonehub_fix.sh + phonehub-tool.jar, log logs/boot-N/phonehub-fix.txt: Phone Hub flags/settings in /data. PHONEHUB_FIX=0 = off.
+  GBOS_PHONEHUB_START=
+  if [ "${PHONEHUB_FIX:-1}" != 0 ] && [ -f "$G/phonehub_fix.sh" ] && [ -f "$G/phonehub-tool.jar" ]; then
+    GBOS_PHONEHUB_START="    start gbos_phonehub_fix"
+    log "hook: phone hub settings service queued (phonehub-fix.txt)"
+  fi
   gbos_tablet_mode_config
   gbos_sysupdate_rc
+  gbos_thermal_hal_select
+  gbos_ath11k_wifi_tuning
+  gbos_apps_rc
   FPRC=
   if [ "${FINGERPRINT:-1}" != 0 ]; then
     if [ -x "$G/gbos_fp" ]; then
@@ -1010,6 +1465,19 @@ on post-fs-data
     mkdir /data/vendor/crosfp 0770 system system
     mkdir /data/vendor/crosfp/gbos_fp 0770 system system
     start gbos_fp"
+        # usb/ror_clear.sh, log logs/boot-N/ror.txt: undoes Play services' resume-on-reboot request of every boot, which
+        # otherwise makes the second unlock of a boot password-only (no fingerprint).
+        if [ -f "$G/ror_clear.sh" ]; then
+          FPRC="$FPRC
+service gbos_ror_clear /system/bin/sh /postinstall/gbos/ror_clear.sh /postinstall/gbos/logs/boot-$N/ror.txt
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+on property:sys.boot_completed=1
+    start gbos_ror_clear"
+        fi
         log "hook: fingerprint: starting Goodix HAL for $FPDEV${FPARGS:+ ($FPARGS)}"
       else
         log "hook: fingerprint: Goodix 27c6:6384 not present; CrosFP left as-is"
@@ -1037,13 +1505,29 @@ on post-fs-data
 # the FAT cluster chain before power-off (fsck: "size ... should at most be 4046848"). Rotating
 # closes each file; logcat.txt is newest, then logcat.txt.1, .2, ...
 # Rotate at 1 MB, keep last 10 files to reduce USB flash drive write wear and I/O latency
-service gbos_logcat /system/bin/logcat -b all -v threadtime -r 1024 -n 10 -f /postinstall/gbos/logs/boot-$N/logcat.txt
+service gbos_logcat /system/bin/logcat -b all -v threadtime -r 1024 -n 10 -f /postinstall/gbos/logs/boot-$N/logcat.txt$GBOS_LOGCAT_FILTER
     user root
     group root log
     seclabel u:r:shell:s0
 
+# The first 10 minutes on their own: logcat.txt's 11 MB ring covered only the last 5.8 h of a 6.9 h boot (boot 19), so the start,
+# where most failures are, was gone. 41 files of 1 MB is room for well over 10 minutes; timeout then stops it for the rest of the boot.
+service gbos_logcat_boot /system/bin/timeout 600 /system/bin/logcat -b all -v threadtime -r 1024 -n 40 -f /postinstall/gbos/logs/boot-$N/logcat-boot.txt$GBOS_LOGCAT_FILTER
+    user root
+    group root log
+    seclabel u:r:shell:s0
+    oneshot
+
 # Crash buffer only (FATAL EXCEPTION / native crashes): small, so it survives a hard power-off.
 service gbos_crashlog /system/bin/logcat -b crash -v threadtime -f /postinstall/gbos/logs/boot-$N/crash.txt
+    user root
+    group root log
+    seclabel u:r:shell:s0
+
+# App Cast attestation capture (started only when APPCAST_DEBUG=1, see gbos_configure_appcast_debug).
+# Own filterspec: the key tags at VERBOSE plus everything else at INFO (so the streaming app and the
+# phone-side verdict still show), independent of GBOS_LOGCAT_FILTER which drops keystore2 to :F.
+service gbos_appcast_log /system/bin/logcat -b all -v threadtime -r 1024 -n 20 -f /postinstall/gbos/logs/boot-$N/appcast.txt MultideviceSync:V Phenotype:V keystore2:V RemoteProvisioning:V IRPC:V *:I
     user root
     group root log
     seclabel u:r:shell:s0
@@ -1070,6 +1554,21 @@ service gbos_sensordiag /system/bin/sh /postinstall/gbos/sensordiag.sh /postinst
     oneshot
     disabled
 
+service gbos_sleepdiag /system/bin/sh /postinstall/gbos/sleepdiag.sh /postinstall/gbos/logs/boot-$N/sleep.txt
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# Phone Hub flags and settings in Android's /data (usb/phonehub_fix.sh), polls up to 30 min for a signed-in user.
+service gbos_phonehub_fix /system/bin/sh /postinstall/gbos/phonehub_fix.sh /postinstall/gbos /postinstall/gbos/logs/boot-$N/phonehub-fix.txt
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
 service gbos_sensor_trial /system/bin/sh /postinstall/gbos/sensor_trial_diag.sh /postinstall/gbos/logs/boot-$N/sensor-trial.txt
     user root
     group root
@@ -1080,6 +1579,8 @@ service gbos_sensor_trial /system/bin/sh /postinstall/gbos/sensor_trial_diag.sh 
 $GBOS_TABLET_MODE_SERVICE
 
 $GBOS_SYSUPDATE_RC
+
+$GBOS_APPS_RC
 
 # Capture camera probe state as soon as Android finishes booting.
 service gbos_cameradiag /system/bin/sh -c ". /postinstall/gbos/hwdetect.sh; ( date; gbos_report_camera_bus_devices; gbos_report_camera_media_graph; gbos_report_camera_debug ) > /postinstall/gbos/logs/boot-$N/camera.txt 2>&1"
@@ -1113,6 +1614,7 @@ $GBOS_GPU_IRQ_LINK
 on post-fs-data
 $IDCRC
 $GBOS_VENUS_PROPS
+$GBOS_IPTS_IDC_START
 on boot
 $GBOS_VM_INPUT_START
     setprop persist.zygote.zygote_next.start_on_boot false
@@ -1122,17 +1624,20 @@ $GBOS_DRM_DEBUG_STOP
 $GBOS_KVM_TRACE_STOP
     # Speakup synth hardware probe causes kernel panic if unassigned
     write /sys/accessibility/speakup/synth none
-    # Maximize CPU frequency governor permanently
-    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor performance
-    write /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor performance
-    write /sys/devices/system/cpu/cpu2/cpufreq/scaling_governor performance
-    write /sys/devices/system/cpu/cpu3/cpufreq/scaling_governor performance
+    # CPU governor/EPP back to Google's powertool (hardware GPU), see CPURC in hook.sh.
+    $CPURC
     $TRUSTYSTOP
-    start gbos_skip_setup
+$SKIPSETUP_START
     start gbos_optimize
+    start gbos_powerdiag
     start gbos_sensordiag
+$GBOS_SLEEPDIAG_START
+$GBOS_KEYLOG_START
+$GBOS_POWERBTN_START
 $GBOS_TABLET_MODE_START
 $GBOS_SYSUPDATE_START
+$GBOS_APPS_START
+$GBOS_PHONEHUB_START
 $GBOS_SENSOR_TRIAL_START
     start gbos_cameradiag
 $GBOS_CAMERA_CAPTURE_START
@@ -1164,6 +1669,16 @@ service gbos_optimize /system/bin/sh /postinstall/gbos/optimize.sh
     group root
     seclabel u:r:shell:s0
     oneshot
+
+# Touchpad desktop defaults (optimize.sh touchpad): again once the first real user's storage is unlocked, for a user made after boot.
+service gbos_touchpad /system/bin/sh /postinstall/gbos/optimize.sh touchpad
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+on property:sys.user.10.ce_available=true
+    start gbos_touchpad
 
 # Android 17 zygote_next (Native Framework Prototype): its subspecies children die in "Reinitialization" here, so isolated app processes
 # (Chrome GPU/sandboxed, WebView) never start: blank app windows. usb/native_zygote.sh keeps the framework flag off and logs zygote_next's
@@ -1234,6 +1749,16 @@ service gbos_wmsize /system/bin/wm size $WMSIZE
 
 # Display diagnostics, 70 s after boot (washed-out colours): DRM atomic state (CTM, gamma, Broadcast RGB,
 # colour pipeline), i915 pipe/dither/bpc info, panel EDID, and SurfaceFlinger/colour-mode settings.
+# CPU power and temperature, 90 s after boot: cpufreq driver/governor/EPP per policy (gbos_cpu_power in optimize.sh, then Google's
+# powertool), the thermal zones and their temperatures (millidegrees C), the gbos-cpu kernel log lines, the thermal/power properties
+# and what Android's thermal HAL reports. No shell variables here: init reads $ in an .rc line as a property.
+service gbos_powerdiag /system/bin/sh -c "sleep 90; ( grep . /sys/devices/system/cpu/intel_pstate/status /sys/devices/system/cpu/intel_pstate/no_turbo /sys/devices/system/cpu/cpufreq/policy*/scaling_driver /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference /sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq /sys/class/thermal/thermal_zone*/type /sys/class/thermal/thermal_zone*/temp; dmesg | grep -E 'gbos-cpu|x86_pkg_temp'; getprop | grep -E 'thermal|powertool|powerhal|gbos'; dumpsys thermalservice ) > /postinstall/gbos/logs/boot-$N/power.txt 2>&1"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
 service gbos_displaydiag /system/bin/sh -c "sleep 70; ( mount -t debugfs debugfs /sys/kernel/debug; head -n 20000 /sys/kernel/debug/dri/*/state /sys/kernel/debug/dri/*/i915_display_info /sys/kernel/debug/dri/*/i915_display_capabilities /sys/kernel/debug/dri/*/eDP-1/*; echo EDID; od -A x -t x1 /sys/class/drm/card*-eDP-1/edid; dumpsys SurfaceFlinger; dumpsys color_display; dumpsys display; settings list secure; settings list system ) > /postinstall/gbos/logs/boot-$N/display.txt 2>&1"
     user root
     group root graphics
@@ -1245,6 +1770,15 @@ service gbos_displaydiag /system/bin/sh -c "sleep 70; ( mount -t debugfs debugfs
 service gbos_iptsd /system/bin/sh /postinstall/gbos/surface/iptsd-run.sh $N
     user root
     group root input
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# The IPTSD uinput device uses the source HID vendor/product (1B96:0979). Create its
+# Android IDC at post-fs-data, before InputReader enumerates the virtual direct-touch device.
+service gbos_surface_laptop1_touch_idc /system/bin/sh -c "mkdir -p /data/system/devices/idc && echo 'device.internal = 1' > /data/system/devices/idc/Vendor_1b96_Product_0979.idc && echo 'touch.deviceType = touchScreen' >> /data/system/devices/idc/Vendor_1b96_Product_0979.idc && echo 'touch.orientationAware = 1' >> /data/system/devices/idc/Vendor_1b96_Product_0979.idc && chown system:system /data/system/devices/idc/Vendor_1b96_Product_0979.idc && chmod 0644 /data/system/devices/idc/Vendor_1b96_Product_0979.idc"
+    user root
+    group root
     seclabel u:r:shell:s0
     oneshot
     disabled
@@ -1276,6 +1810,15 @@ service gbos_talkback /system/bin/sh -c "[ '$ACCESSIBILITY' = talkback ] || exit
 
 # VM without a Bluetooth controller (see GBOS_VM_NOBT_START): switch Bluetooth off for good.
 service gbos_vm_nobt /system/bin/sh -c "cmd bluetooth_manager disable; settings put global bluetooth_on 0"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+# Button key log, logs/boot-N/keys.txt (gbos_keylog in hwdetect.sh): events of the button devices and the power/volume/mute keys
+# of any device, never other keys. Stops after 600 lines.
+service gbos_keylog /system/bin/sh -c ". /postinstall/gbos/hwdetect.sh; gbos_keylog /postinstall/gbos/logs/boot-$N/keys.txt"
     user root
     group root
     seclabel u:r:shell:s0
@@ -1321,6 +1864,14 @@ service gbos_vm_screen /system/bin/sh -c "[ -e /data/local/tmp/.gbos_vm_screen ]
     oneshot
     disabled
 
+# Power button short press (POWER_BUTTON in gbos.cfg, gbos_power_button_cmd): Settings.Global power_button_short_press.
+service gbos_powerbtn /system/bin/sh -c "sleep 5; $GBOS_POWERBTN_CMD"
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
 # "Device name" in Settings (Settings.Global.device_name): kept in step with DEVICE_MODEL from gbos.cfg.
 service gbos_devname /system/bin/sh -c "sleep 15; [ -n '$DEVICE_MODEL' ] && settings put global device_name '$DEVICE_MODEL'"
     user root
@@ -1337,7 +1888,11 @@ service gbos_soft_gk /postinstall/gbos/soft_gk
     seclabel u:r:hal_gatekeeper_default:s0
     interface aidl android.hardware.gatekeeper.IGatekeeper/default
 
+$GBOS_THERMAL_HAL_RC
+
 $FPRC
+
+$GBOS_ATH11K_PS_RC
 
 # Trusty security VM (KeyMint/Gatekeeper TEE) as a plain KVM VM: no pKVM on this laptop.
 # vendor/build.prop's protected_vm.supported=1 is hidden (see below), so the launcher falls back
@@ -1348,6 +1903,13 @@ on early-init
     # /dev/ashmem, which needs the Rust ashmem driver. Force memfd (kernel/ashmem_shim answers
     # the ashmem ioctls on memfd).
     setprop sys.use_memfd true
+    # Google's product/etc/build.prop sets remote_provisioning.{tee,strongbox}.rkp_only=1: keystore2 then fails every key
+    # generation with an attestation challenge ("Trying to get IRPC name" / HARDWARE_TYPE_UNAVAILABLE: the RKP HAL is hidden
+    # with Trusty). With 0 it falls back to the KeyMint's own attestation key (km_compat's software one): attested keys
+    # generate, with a software-rooted chain that remote verifiers (e.g. the phone side of phone mirroring) still reject.
+    setprop remote_provisioning.tee.rkp_only 0
+    setprop remote_provisioning.strongbox.rkp_only 0
+$GBOS_APPCAST_PROPS
 on init && property:trusty.security_vm.enabled=1
     setprop desktop.security_vm.vm_image /system_ext/etc/vm/trusty_vm/desktop_trusty_ext_boot_signed.elf
     setprop trusty.security_vm.vm_cid 200
@@ -1368,6 +1930,7 @@ $GBOS_LOGCAT_START
     start gbos_crashlog
 on post-fs-data
 $GBOS_LOGCAT_START
+$GBOS_APPCAST_START
     start gbos_sync
     start gbos_crashlog
     # KernelSU: the daemon has to be in /data/adb before the kernel's own init.rc runs it.
@@ -1447,6 +2010,19 @@ if [ "$DEVICE_MODEL" = "auto" ]; then
     DEVICE_MODEL=""
   fi
 fi
+# Auto-detect real laptop serial from DMI if set to auto
+if [ "$DEVICE_SERIAL" = "auto" ]; then
+  _ser=$(cat /sys/class/dmi/id/product_serial 2>/dev/null | tr -d '\000\r\n' | sed -e 's/[^a-zA-Z0-9]//g')
+  case "$_ser" in
+    ''|'None'|'Defaultstring'|'SystemSerialNumber'|'TobefilledbyOEM') _ser="" ;;
+  esac
+  if [ -n "$_ser" ]; then
+    DEVICE_SERIAL="$_ser"
+    command -v log >/dev/null 2>&1 && log "hook: auto-detected device serial: $DEVICE_SERIAL"
+  else
+    DEVICE_SERIAL=""
+  fi
+fi
 DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_color_display=|^ro.surface_flinger.has_HDR_display='
 [ "$GPU_SW" = 1 ] && DROP="$DROP|^ro.surface_flinger.supports_background_blur=|^persist.sys.sf.disable_blurs=|^ro.launcher.blur.appLaunch=|^ro.vendor.hwc.use_overlay_planes=|^vendor.hwc.drm.use_overlay_planes=|^vendor.hwc.drm.scale_with_gpu=|^vendor.hwc.drm.enable_color_pipeline=|^ro.hwui.use_vulkan=|^ro.surface_flinger.default_composition_pixel_format=|^debug.renderengine.backend=|^debug.renderengine.graphite=|^debug.renderengine.graphite_desktop_optin=|^debug.renderengine.vulkan=|^ro.hwui.render_ahead=|^ro.surface_flinger.max_frame_buffer_acquired_buffers=|^debug.sf.enable_gl_backpressure="   # blur on the CPU is far too slow
 # drm_hwcomposer logs at VERBOSE on every frame on i915 ("Missing optional LOG_GAMMA_LUT property, falling back to
@@ -1455,6 +2031,7 @@ DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_c
 [ "${DRMHWC_VERBOSE:-0}" != 1 ] && DROP="$DROP|^log.tag.drmhwc=|^persist.log.tag.drmhwc="
 [ -n "$DENSITY" ] && DROP="$DROP|^ro.sf.lcd_density="
 [ -n "$DEVICE_MODEL" ] && DROP="$DROP|^ro.product.model=|^ro.product.vendor.model=|^ro.product.marketname=|^ro.product.vendor.marketname="
+[ -n "$DEVICE_SERIAL" ] && DROP="$DROP|^ro.serialno=|^ro.boot.serialno="
 { grep -v -E "$DROP" /new/vendor/build.prop
   echo "ro.surface_flinger.has_wide_color_display=false"
   echo "ro.surface_flinger.has_HDR_display=false"
@@ -1466,10 +2043,16 @@ DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_c
   # (2,142 of boot-5's logcat lines, 2026-11-22, pushing real logs out of the rotated files). It must keep running: it is what
   # inhibits the touchpad when the keyboard is attached and folded. ERROR keeps its real failures.
   echo "log.tag.touchpad-inhibitor=ERROR"
+  # Read by optimize.sh (gbos_cpu_power): keep the CPU at "performance" after boot.
+  if [ "${CPUPERF:-0}" = 1 ]; then echo "ro.gbos.cpu_performance=1"; fi
+  # Read by optimize.sh (gbos_touchpad_defaults): TOUCHPAD_DEFAULTS=0 keeps Google's touchpad defaults.
+  [ "${TOUCHPAD_DEFAULTS:-1}" = 0 ] && echo "ro.gbos.touchpad_defaults=0"
   if [ "$GPU_SW" = 1 ]; then
     echo "ro.surface_flinger.supports_background_blur=0"
     # Read by optimize.sh: animations and window blur are only switched off while the CPU composites (hardware GPUs keep Google's defaults).
-    echo "ro.gbos.software_rendering=1"
+    # Not with RADV: GPU_SW=1 also covers amdgpu with a hardware Vulkan driver (gralloc, HWC props), and setting this there zeroed the
+    # animation scales on every boot (issue 53, Ryzen AI 7 350 / Radeon 860M).
+    case "$GPU_VK" in radv|hasvk|venus) ;; *) echo "ro.gbos.software_rendering=1";; esac
     echo "persist.sys.sf.disable_blurs=1"
     echo "ro.launcher.blur.appLaunch=0"
     # Hardware cursor & overlay planes:
@@ -1527,23 +2110,146 @@ DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_c
     echo "ro.product.marketname=$DEVICE_MODEL"
     echo "ro.product.vendor.marketname=$DEVICE_MODEL"
   fi
+  if [ -n "$DEVICE_SERIAL" ]; then
+    echo "ro.serialno=$DEVICE_SERIAL"
+    echo "ro.boot.serialno=$DEVICE_SERIAL"
+  fi
+  case "${WIFI_COUNTRY:-}" in
+    [A-Z][A-Z]) echo "ro.boot.wificountrycode=$WIFI_COUNTRY" ;;
+  esac
 } > /tmp/vendor.build.prop && mount --bind /tmp/vendor.build.prop /new/vendor/build.prop \
   && log "hook: vendor build.prop: protected_vm.supported hidden, sRGB-only display, lcd_density=${DENSITY:-stock}, software GPU props=${GPU_SW:-0}"
-# On AMD CPUs, Intel Houdini (libhoudini.so) fails to initialize (0x00010002), breaking all
-# arm64-only apps such as SettingsIntelligence (Settings search). Switch to Berberis
-# (libndk_translation.so), which is already present in the image and activates via berberis_arm_or_arm64.rc.
-if grep -q 'AuthenticAMD' /proc/cpuinfo 2>/dev/null && [ -f /new/system/lib64/libndk_translation.so ]; then
-  _nb_i=0
-  for _nb_f in /new/system/build.prop /new/system/etc/prop.default /new/system_ext/etc/build.prop /new/product/etc/build.prop /new/vendor/default.prop /new/vendor/build.prop /new/odm/etc/build.prop; do
-    if [ -f "$_nb_f" ] && grep -q '^ro\.dalvik\.vm\.native\.bridge=libhoudini\.so$' "$_nb_f" 2>/dev/null; then
-      _nb_i=$((_nb_i + 1))
-      sed 's/^ro\.dalvik\.vm\.native\.bridge=libhoudini\.so$/ro.dalvik.vm.native.bridge=libndk_translation.so/' "$_nb_f" > "/tmp/nb_prop_${_nb_i}.prop" \
-        && mount --bind "/tmp/nb_prop_${_nb_i}.prop" "$_nb_f" \
-        && log "hook: AMD CPU: switched native.bridge to libndk_translation.so in $_nb_f"
-    fi
+# Keyboard backlight (tested by tools/test_kbd_backlight.sh): Google's IDC for the built-in keyboard points Android's keyboard
+# backlight at the Chromebook EC's LED (/sys/devices/platform/GOOG0002:00/leds/chromeos::kbd_backlight). Elsewhere that path does
+# not exist, so Android could never set the backlight and logged "EventHub: Can not write to file" on every key press (Latitude
+# 7320, NVMe boot 14: 650 times in two minutes). gbos_kbd_backlight_idc writes a copy that points at this laptop's own
+# *::kbd_backlight LED (dell::kbd_backlight here), with brightness steps that land on each of its levels: Android's levels are
+# 0-255 and EventHub scales them by the LED's max_brightness (Dell: 2 levels), so Google's 0..54 would all round to off.
+gbos_kbd_backlight_idc() { # SRC_IDC OUT_IDC [SYSFS_ROOT]: prints "LED_DIR MAX" when it wrote OUT_IDC
+  _ks=${3:-}
+  _kn=$(sed -n 's/^device\.additionalSysfsLedsNode *= *//p' "$1" 2>/dev/null | head -n 1)
+  [ -n "$_kn" ] || return 1
+  [ -d "$_ks$_kn" ] && return 1                       # Google's LED exists (a real Googlebook): keep its file
+  for _kl in "$_ks"/sys/class/leds/*::kbd_backlight; do
+    [ -e "$_kl" ] || continue
+    _kd=$(readlink -f "$_kl") || continue
+    _kd=${_kd#"$_ks"}
+    _km=$(cat "$_kl/max_brightness" 2>/dev/null)
+    case $_km in ''|*[!0-9]*|0) continue;; esac
+    _kv=0; _ki=1
+    while [ "$_ki" -le "$_km" ] && [ "$_ki" -le 20 ]; do
+      _kv="$_kv,$(( (255 * _ki + _km - 1) / _km ))"; _ki=$((_ki + 1))
+    done
+    sed -e "s#^device\.additionalSysfsLedsNode *=.*#device.additionalSysfsLedsNode = $_kd#" \
+        -e "s#^keyboard\.backlight\.brightnessLevels *=.*#keyboard.backlight.brightnessLevels = $_kv#" "$1" > "$2" || return 1
+    echo "$_kd $_km"
+    return 0
   done
-  [ "$_nb_i" = 0 ] && log "hook: AMD CPU: ro.dalvik.vm.native.bridge=libhoudini.so not found in checked prop files"
+  return 1
+}
+# The LED's brightness file is root 0644, but EventHub writes it from system_server (uid system): every write failed with
+# "EventHub: Can not write to file, error: Permission denied" (7320, NVMe boot 16: 305 times; SELinux was permissive, so it is
+# the file mode). Hand it to system:system 0664, as Google's init does for the Chromebook EC's LED. sysfs keeps the owner
+# across switch_root, and ueventd has no rule for this LED that would reset it.
+gbos_kbd_backlight_owner() { # LED_DIR [SYSFS_ROOT]
+  _kf=${2:-}$1/brightness
+  [ -f "$_kf" ] || return 1
+  chown 1000:1000 "$_kf" && chmod 0664 "$_kf"
+}
+_kbi=/new/vendor/usr/idc/AT_Translated_Set_2_keyboard.idc
+if [ -f "$_kbi" ]; then
+  if _kbl=$(gbos_kbd_backlight_idc "$_kbi" /tmp/AT_Translated_Set_2_keyboard.idc); then
+    mount --bind /tmp/AT_Translated_Set_2_keyboard.idc "$_kbi" \
+      && log "hook: keyboard backlight: Android now drives ${_kbl% *} (max_brightness ${_kbl##* }) instead of the Chromebook EC's LED" \
+      || log "hook: keyboard backlight: bind of the keyboard IDC FAILED"
+    gbos_kbd_backlight_owner "${_kbl% *}" \
+      && log "hook: keyboard backlight: ${_kbl% *}/brightness is now system:system 0664" \
+      || log "hook: keyboard backlight: could not hand ${_kbl% *}/brightness to system (Android cannot set it)"
+  else
+    log "hook: keyboard backlight: Google's IDC kept (its LED exists, or no *::kbd_backlight LED: $(ls /sys/class/leds 2>/dev/null | tr '\n' ' '))"
+  fi
 fi
+# --- native bridge (ARM apps) ---
+# Google's image runs ARM-only apps through a native bridge and has two: Intel's Houdini (libhoudini.so, the image's
+# default) and Google's Berberis (libndk_translation.so, activated by berberis_arm_or_arm64.rc). On AMD CPUs Houdini fails
+# to initialize (0x00010002), breaking every arm64-only app such as SettingsIntelligence (Settings search), so auto picks
+# Berberis there. NATIVE_BRIDGE in gbos.cfg: auto (default), houdini, ndk (try the other one when an ARM app fails).
+gbos_native_bridge_pick() {
+  case "${NATIVE_BRIDGE:-auto}" in
+    houdini|libhoudini.so) echo houdini;;
+    ndk|berberis|libndk_translation.so) echo ndk;;   # berberis / the library names: main's earlier spelling (XPS 13 9310, bb0ad6c)
+    *) if grep -q 'AuthenticAMD' "${CPUINFO:-/proc/cpuinfo}" 2>/dev/null; then echo ndk; else echo houdini; fi;;
+  esac
+}
+# $1 = root of the mounted Android partitions (/new). Rewrites ro.dalvik.vm.native.bridge in the prop files that name the
+# other bridge (bind-mounted copies; the erofs images are untouched).
+gbos_native_bridge_apply() {
+  _nb_want=$(gbos_native_bridge_pick)
+  case "$_nb_want" in ndk) _nb_lib=libndk_translation.so; _nb_old=libhoudini.so;; *) _nb_lib=libhoudini.so; _nb_old=libndk_translation.so;; esac
+  if [ ! -f "$1/system/lib64/$_nb_lib" ] && [ ! -f "$1/vendor/lib64/$_nb_lib" ]; then
+    log "hook: native bridge: $_nb_lib not in this image, left as it is (NATIVE_BRIDGE=${NATIVE_BRIDGE:-auto})"
+    return 1
+  fi
+  _nb_i=0
+  for _nb_f in "$1/system/build.prop" "$1/system/etc/prop.default" "$1/system_ext/etc/build.prop" "$1/product/etc/build.prop" "$1/vendor/default.prop" "$1/vendor/build.prop" "$1/odm/etc/build.prop"; do
+    [ -f "$_nb_f" ] && grep -q "^ro\.dalvik\.vm\.native\.bridge=$_nb_old\$" "$_nb_f" 2>/dev/null || continue
+    _nb_i=$((_nb_i + 1))
+    sed "s/^ro\.dalvik\.vm\.native\.bridge=$_nb_old\$/ro.dalvik.vm.native.bridge=$_nb_lib/" "$_nb_f" > "${TMPDIR:-/tmp}/nb_prop_${_nb_i}.prop" \
+      && mount --bind "${TMPDIR:-/tmp}/nb_prop_${_nb_i}.prop" "$_nb_f" \
+      && log "hook: native bridge: switched to $_nb_lib in ${_nb_f#$1} (NATIVE_BRIDGE=${NATIVE_BRIDGE:-auto})"
+  done
+  [ "$_nb_i" = 0 ] && log "hook: native bridge: $_nb_lib (no prop file named $_nb_old; NATIVE_BRIDGE=${NATIVE_BRIDGE:-auto})"
+  return 0
+}
+# --- end native bridge ---
+gbos_native_bridge_apply /new
+# --- grow data (tested by tools/test_grow_data.sh) ---
+# A persistent (looper) stick written with Rufus/Etcher/dd keeps the image's GBOS_DATA size, so most of a bigger stick is unused.
+# Before stage0 mounts /data (hook.sh runs first), grow GBOS_DATA to the end of the disk and resize its ext4 (offline).
+# Only on a USB disk (never the internal NVMe/eMMC/SATA), only when GBOS_DATA is the last partition and at least 1 GiB is free
+# after it. /data here is plain ext4 (stage0 mounts it, no metadata encryption), so this also works after the first start.
+# Idea from Project Churro (tools/grow-data.sh, run by hand there); our own code. DATA_GROW=0 in gbos.cfg turns it off.
+# Tools: sfdisk, partx, e2fsck, resize2fs from gbos/installer (tools/fetch_installer_tools.sh). GBOS_SYSFS_ROOT=, X= are for tests.
+gbos_grow_data() {
+  [ "${DATA_GROW:-auto}" = 0 ] && return 0
+  _gs=${GBOS_SYSFS_ROOT:-/sys}
+  _gx=${X:-$G/installer/lib/ld-musl-x86_64.so.1 --library-path $G/installer/lib $G/installer/bin}
+  _gd=$(basename "$(readlink -f "$_gs/class/block/$(basename "$DEV")/.." 2>/dev/null)" 2>/dev/null)
+  [ -n "$_gd" ] && [ -e "$_gs/class/block/$_gd/size" ] || return 0
+  case "$(readlink -f "$_gs/class/block/$_gd" 2>/dev/null)" in */usb*) ;; *) return 0;; esac
+  _gp=; _gend=0
+  for _q in "$_gs"/class/block/"$_gd"/*/partition; do
+    [ -e "$_q" ] || continue; _q=${_q%/partition}
+    _e=$(( $(cat "$_q/start") + $(cat "$_q/size") ))
+    [ "$_e" -gt "$_gend" ] && _gend=$_e
+    grep -qx "PARTNAME=GBOS_DATA" "$_q/uevent" 2>/dev/null && { _gp=${_q##*/}; _gpe=$_e; _gn=$(cat "$_q/partition"); }
+  done
+  [ -n "$_gp" ] || return 0
+  [ "$_gpe" = "$_gend" ] || { log "grow data: GBOS_DATA ($_gp) is not the last partition on $_gd, left as it is"; return 0; }
+  # free 512-byte sectors after it, less the 33 of the backup GPT
+  _gfree=$(( $(cat "$_gs/class/block/$_gd/size") - _gend - 33 ))
+  [ "$_gfree" -ge 2097152 ] || return 0
+  for _t in sfdisk partx e2fsck resize2fs; do
+    [ -n "${X:-}" ] || [ -x "$G/installer/bin/$_t" ] || { log "grow data: $_gd has $((_gfree / 2048)) MiB free after GBOS_DATA but gbos/installer/bin/$_t is missing"; return 1; }
+  done
+  log "grow data: $_gp on USB disk $_gd: $((_gfree / 2048)) MiB free after it, growing"
+  # the image's backup GPT sits where the image ended: move it to the disk's end first, then grow partition N to the end
+  $_gx/sfdisk --relocate gpt-bak-std "/dev/$_gd" >> $L/grow-data.txt 2>&1
+  echo ", +" | $_gx/sfdisk --no-reread --no-tell-kernel -N "$_gn" "/dev/$_gd" >> $L/grow-data.txt 2>&1 \
+    || { log "grow data: sfdisk FAILED (grow-data.txt), $_gp left as it was"; return 1; }
+  $_gx/partx -u -n "$_gn" "/dev/$_gd" >> $L/grow-data.txt 2>&1 || log "grow data: partx -u FAILED (the kernel sees the old size until a restart)"
+  $_gx/e2fsck -f -p "/dev/$_gp" >> $L/grow-data.txt 2>&1
+  _grc=$?
+  [ "$_grc" -le 1 ] || { log "grow data: e2fsck rc=$_grc, ext4 not resized (grow-data.txt)"; return 1; }
+  if $_gx/resize2fs "/dev/$_gp" >> $L/grow-data.txt 2>&1; then
+    log "grow data: $_gp now $(( $(cat "$_gs/class/block/$_gp/size" 2>/dev/null || echo 0) / 2048 )) MiB, ext4 resized"
+  else
+    log "grow data: resize2fs FAILED (grow-data.txt): the partition is bigger, the ext4 is not; the next start tries again"
+    return 1
+  fi
+}
+# --- end grow data ---
+[ "${FROM:-}" = nvme ] && gbos_grow_data
 # On non-Intel GPUs (GPU_SW=1, e.g. amdgpu), Intel VA-API (iHD_drv_video.so) cannot open the
 # DRM render node and libdesktop_camera_common panics with Option::unwrap() on None in
 # HardwareJpegDecoderVaapi. Disable hardware JPEG decoding so the USB camera HAL falls back
@@ -1566,6 +2272,43 @@ EOF
   mount --bind /tmp/effect_config_usb.json /new/vendor/etc/camera/effect_config_usb.json \
     && log "hook: USB camera: disabled Vulkan stream_manipulators in effect_config_usb.json (non-Intel GPU)"
 fi
+# --- camera effects accelerator (tested by tools/test_firmware_lockdown.sh) ---
+# Google's video-call effects (background blur, portrait relight, face retouch: VcEffects) run their LiteRT models on the NPU
+# ("*_litert_accelerator": "Npu"), which only Googlebooks (Intel Meteor Lake and newer, /dev/accel) have; the Latitude 7320's
+# camera HAL loads exactly that config (boot 51). Without an NPU the compile fails, SetEffect stalls and the camera HAL aborts on
+# every open while an effect stays on (alesimula/project-churro, Lenovo LOQ 15AHP9). Without an NPU, use LiteRT's CPU path (the
+# face detector's already). $1 = config file, $2 = output; returns 1 when nothing names the NPU.
+gbos_effects_on_cpu() {
+  grep -q '_litert_accelerator": *"Npu"' "$1" 2>/dev/null || return 1
+  sed -E 's/(_litert_accelerator": *)"Npu"/\1"Cpu"/g' "$1" > "$2"
+}
+# Google's effect library picks its config by camera type: effect_config_usb.json for the USB HAL, effect_config_mipi.json for
+# the legacy-wrapper (libcamera) provider, which our built-in cameras use with CAMERA_LIBCAMERA. Google's image ships only the USB
+# one, so the libcamera cameras got no effects at all (provider.rs "Config file not found", stream_manipulators: [], NVMe boot 16:
+# blur FULL set, nothing done). Add a MIPI config that is a copy of the effective USB one (CPU and GPU_SW rewrites included):
+# tmpfs over the read-only folder, everything copied back. $1 = camera config folder, $2 = staging folder.
+# Returns 1 when there is nothing to do, 2 on failure (the folder is left as it was).
+gbos_effects_mipi() {
+  [ -f "$1/effect_config_usb.json" ] && [ ! -e "$1/effect_config_mipi.json" ] || return 1
+  rm -rf "$2" && mkdir -p "$2" && cp -a "$1/." "$2/" && cp "$2/effect_config_usb.json" "$2/effect_config_mipi.json" || return 2
+  mount -t tmpfs -o mode=0755 tmpfs "$1" || return 2
+  cp -a "$2/." "$1/" || { umount "$1"; return 2; }
+}
+# --- end camera effects accelerator ---
+if ls /dev/accel/accel* >/dev/null 2>&1; then
+  log "hook: camera effects: NPU present ($(ls /dev/accel | tr '\n' ' ')), Google's accelerator kept"
+else
+  for _ec in /new/vendor/etc/camera/effect_config*.json; do
+    [ -f "$_ec" ] || continue
+    _eo=/tmp/${_ec##*/}.cpu
+    gbos_effects_on_cpu "$_ec" "$_eo" && mount --bind "$_eo" "$_ec" \
+      && log "hook: camera effects: ${_ec##*/} on the CPU (no NPU): $(grep -c '"Cpu"' "$_eo") models"
+  done
+fi
+gbos_effects_mipi /new/vendor/etc/camera /tmp/vcam; case $? in
+  0) log "hook: camera effects: effect_config_mipi.json added for the libcamera cameras ($(ls /new/vendor/etc/camera | wc -l) entries)" ;;
+  2) log "hook: camera effects: effect_config_mipi.json NOT added (copy or mount failed)" ;;
+esac
 # Only one Trusty VM may own CID 200: drop the plain launcher's auto-start so the on-demand
 # (accessor-registering) launcher runs it, falling back to non-protected by itself.
 R=/new/system_ext/etc/init/desktop-trusty_security_vm_launcher.rc
@@ -1611,7 +2354,8 @@ if [ "${KEEP_LAPIS_POWER_LIMITS:-0}" != 1 ] && [ -f "$LR" ] && gbos_filter_lapis
   log "hook: Lapis CPU power-limit writes removed from init.lapis.rc (firmware limits kept)"
 fi
 gbos_latitude_thermal_config /new "$G/thermal/latitude7320_thermal_info_config.json" \
-  "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" || true
+  "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" || gbos_generic_thermal_config /new
+gbos_thermal_hal_hide_google /new
 # Gatekeeper is Trusty-backed (VSOCK:200) and enroll never returns, so setting a lock-screen
 # password hangs LockSettingsService (and every Settings screen waiting on it). Keep the VINTF
 # declaration but don't start the Trusty service: gbos_soft_gk (gbos.rc above) registers
@@ -1675,21 +2419,41 @@ gbos_vold_boot_disk() { # STICK DEV
   case $gv_sys in */usb*) echo "$2";; esac
   return 0
 }
+# $1 = fstab, $2 = 1 keeps vold's USB rule (the GBOS stick is hidden from it), $3 = 1 when the machine has a built-in eMMC disk.
+# Google's fstab also gives vold a second NVMe drive (nvme[1-9]: a Googlebook's expansion slot) and every MMC host (SD slot and
+# eMMC). On a PC those are internal disks (Windows, data), which vold would mount read-write or offer to format: the NVMe rule always
+# goes, the MMC one when an eMMC disk is present (SD card readers keep working on other machines). Idea from alesimula/project-churro.
 gbos_stage0_fstab_overlay() {
+  _fo_mmc='/^[^#]*mmc_host[^[:space:]]*[[:space:]].*voldmanaged=/d'
+  [ "${3:-0}" = 1 ] || _fo_mmc='/^#gbos-never-matches#/d'
   if [ "${2:-0}" = 1 ]; then
-    sed -e 's#^/dev/block/by-name/userdata[[:space:]][[:space:]]*#LABEL=gbos-data-mounted-by-stage0 #' "$1"
+    sed \
+      -e '/^[^#]*\/nvme\/nvme\[1-9\][^[:space:]]*[[:space:]].*voldmanaged=/d' \
+      -e "$_fo_mmc" \
+      -e 's#^/dev/block/by-name/userdata[[:space:]][[:space:]]*#LABEL=gbos-data-mounted-by-stage0 #' "$1"
   else
     sed \
       -e '/voldmanaged=usb/d' \
+      -e '/^[^#]*\/nvme\/nvme\[1-9\][^[:space:]]*[[:space:]].*voldmanaged=/d' \
+      -e "$_fo_mmc" \
       -e 's#^/dev/block/by-name/userdata[[:space:]][[:space:]]*#LABEL=gbos-data-mounted-by-stage0 #' "$1"
   fi
+}
+# 1 when a built-in eMMC disk is present (an MMC card of type "MMC"; SD cards say "SD"). SYS= is only for tests.
+gbos_has_emmc() {
+  for _he in "${SYS:-/sys}"/bus/mmc/devices/*/type; do
+    [ "$(cat "$_he" 2>/dev/null)" = MMC ] && { echo 1; return 0; }
+  done
+  echo 0
 }
 F=/new/vendor/etc/fstab.android-desktop
 VOLD_USB_OK=0
 VOLD_BOOT_DISK=$(gbos_vold_boot_disk "${STICK:-}" "${DEV:-}")
 if gbos_hide_boot_usb_from_vold "$VOLD_BOOT_DISK"; then VOLD_USB_OK=1; fi
 FSTAB_OVERLAY_OK=0
-if gbos_stage0_fstab_overlay "$F" "$VOLD_USB_OK" > /tmp/fstab.android-desktop; then
+GBOS_EMMC=$(gbos_has_emmc)
+if gbos_stage0_fstab_overlay "$F" "$VOLD_USB_OK" "$GBOS_EMMC" > /tmp/fstab.android-desktop; then
+  log "hook: vold: second-NVMe rule removed$([ "$GBOS_EMMC" = 1 ] && echo ', MMC rule removed (built-in eMMC disk present)' || echo ', MMC/SD rule kept (no eMMC disk)')"
   if grep -q '^LABEL=gbos-data-mounted-by-stage0 /data ' /tmp/fstab.android-desktop; then
     log "hook: duplicate userdata wait skipped (stage0 already mounted /data)"
   else
@@ -1836,6 +2600,20 @@ if [ -f $G/audio/gbos-hda-pch/audio_config.xml ]; then
     ASRC=/tmp/gbos-audio/$AC; ADEF=/tmp/gbos-audio/audio_default.xml
   else
     ASRC=$G/audio/gbos-hda-pch; ADEF=$G/audio/audio_default.xml
+    # The template's Master volume 87 is the usual Realtek maximum. A codec with another step count (ALC298: 127, issues 31/32)
+    # gets a copy with its own maxima (usb/audio/volmax.sh); the shipped files stay as they are.
+    CNO=$(echo "$CARD" | sed -n 's/^ *\([0-9][0-9]*\) \[.*/\1/p')
+    if [ -n "$CNO" ] && [ -f $G/audio/volmax.sh ] && rm -rf /tmp/gbos-audio/$AC && cp -r $ASRC /tmp/gbos-audio/$AC; then
+      VMSG=$(sh $G/audio/volmax.sh /proc/asound/card$CNO /tmp/gbos-audio/$AC/mixer_paths.xml) && ASRC=/tmp/gbos-audio/$AC
+      log "hook: audio $VMSG"
+    fi
+    # The template's jack device "HDA Intel PCH Headphone Mic" is the Latitude 5300's combo jack. A board with separate jacks
+    # (desktop OptiPlex 3020: "Front Headphone", "Front Mic"; issue 88) has no such device, and dras then gives no sound at all.
+    # jacks.sh names the devices this card has (usb/audio/jacks.sh, the same choice gen_config.sh makes for other cards).
+    if [ -f $G/audio/jacks.sh ]; then
+      [ "$ASRC" = /tmp/gbos-audio/$AC ] || { rm -rf /tmp/gbos-audio/$AC && cp -r $ASRC /tmp/gbos-audio/$AC && ASRC=/tmp/gbos-audio/$AC; }
+      [ "$ASRC" = /tmp/gbos-audio/$AC ] && JMSG=$(sh $G/audio/jacks.sh $ASRC/audio_config.xml "$CNAME") && log "hook: audio $JMSG"
+    fi
   fi
   mkdir -p /tmp/vaudio && mount --bind $A /tmp/vaudio && mount -t tmpfs -o mode=0755 tmpfs $A \
     && for f in /tmp/vaudio/*; do n=${f##*/}; { [ -d $f ] && mkdir -p $A/$n || touch $A/$n; } && mount --bind $f $A/$n; done \
@@ -1849,6 +2627,54 @@ fi
 mount --bind /tmp/empty.rc /new/vendor/etc/init/hal_desktop_charge_control_default.rc 2>/dev/null && log "hook: charge_control disabled"
 mount --bind /tmp/empty.rc /new/vendor/etc/init/suspend_notification_service.rc 2>/dev/null && log "hook: suspend_notification disabled"
 mount --bind /tmp/empty.rc /new/vendor/etc/init/suspend_diagnostics.rc 2>/dev/null && log "hook: suspend_diagnostics disabled"
+# --- pstore release (tested by tools/test_firmware_lockdown.sh) ---
+# efi_pstore keeps every oops/panic record in the firmware's EFI variable store (NVRAM) until someone deletes it; nothing did,
+# so records piled up across crashes, and a full NVRAM upsets some firmware (no boot entries saved, settings lost). stage0 copies
+# them to logs/boot-N/pstore-prev; once each one is there with the same size, delete it from /sys/fs/pstore (= from NVRAM).
+# A record that was not copied stays. $1 = pstore dir, $2 = copy dir. Prints "kept deleted".
+gbos_pstore_release() {
+  _pr_k=0; _pr_d=0
+  for _pr_f in "$1"/*; do
+    [ -f "$_pr_f" ] || continue
+    if [ -f "$2/${_pr_f##*/}" ] && [ "$(wc -c < "$_pr_f")" = "$(wc -c < "$2/${_pr_f##*/}")" ] && rm -f "$_pr_f" 2>/dev/null \
+       && [ ! -e "$_pr_f" ]; then _pr_d=$((_pr_d + 1)); else _pr_k=$((_pr_k + 1)); fi
+  done
+  echo "$_pr_k $_pr_d"
+}
+# --- end pstore release ---
+if grep -q ' /sys/fs/pstore pstore ' /proc/mounts 2>/dev/null; then
+  read -r _pr_kept _pr_del <<EOF
+$(gbos_pstore_release /sys/fs/pstore "$L/pstore-prev")
+EOF
+  [ "$_pr_kept$_pr_del" = 00 ] || log "hook: pstore: $_pr_del crash record(s) copied to pstore-prev and deleted from EFI NVRAM, $_pr_kept kept"
+fi
+# --- firmware lockdown (tested by tools/test_firmware_lockdown.sh) ---
+# SAFETY: Googlebooks update their own firmware from Android without asking. fwupd starts at every boot ("on boot": the fwupd-binder
+# daemon plus fwupd_blocking_update) with the public LVFS remote enabled and ApprovalRequired=false: on a PC it can match and flash
+# the BIOS (UEFI capsule), NVMe SSD, dock and USB-hub firmware (Dell publishes Latitude firmware there). The 7320's boot 51 ran
+# fwupdmgr every boot, and the VPD executor ran flashrom against the laptop's SPI flash (it failed only because this kernel has no
+# /dev/mem and no SPI-flash driver). futility-executor is the coreboot updater HAL. Idea from alesimula/project-churro
+# (features/firmware-lockdown), deliberately without a switch to turn it back on. Kept: the VPD executor service itself
+# (system_server's DesktopRepairModeService waits for it and the watchdog would kill system_server); with vpd/flashrom unusable
+# every call fails, which system_server already catches. Every tool is bound to /dev/null: exec fails with EACCES.
+# $1 = new root. Prints one line per thing done.
+gbos_firmware_lockdown() {
+  _fl_n=0
+  for _fl_rc in fwupd futility-executor fwtool; do
+    [ -f "$1/vendor/etc/init/$_fl_rc.rc" ] && mount --bind /tmp/empty.rc "$1/vendor/etc/init/$_fl_rc.rc" \
+      && echo "service $_fl_rc.rc hidden"
+  done
+  _fl_x=$1/vendor/etc/vintf/manifest/vendor.google.desktop.futility-executor.xml
+  [ -f "$_fl_x" ] && echo '<manifest version="9.0" type="device"/>' > /tmp/futility-executor.xml \
+    && mount --bind /tmp/futility-executor.xml "$_fl_x" && echo "futility-executor VINTF declaration hidden"
+  for _fl_b in flashrom futility vpd fwtool elogtool fwupdmgr fwupd-binder fwupd_blocking_update fw-updater-wrapper; do
+    [ -f "$1/vendor/bin/$_fl_b" ] && mount --bind /dev/null "$1/vendor/bin/$_fl_b" && _fl_n=$((_fl_n + 1))
+  done
+  echo "$_fl_n firmware tools made unusable"
+}
+# --- end firmware lockdown ---
+: > /tmp/empty.rc
+gbos_firmware_lockdown /new | while read -r _fl_l; do log "hook: firmware lockdown: $_fl_l"; done
 log "hook: kvm: $(ls /sys/class/misc | grep -E 'kvm|vhost' | tr '\n' ' ')"
 
 # KVM trace -> kvmtrace.txt is opt-in; it can write tens of megabytes while Trusty starts.

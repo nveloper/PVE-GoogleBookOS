@@ -3,7 +3,7 @@
 #
 # ERASES THE WHOLE TARGET DISK and lays it out as:
 #   p1 GBOS_EFI   512 MiB FAT32, EFI system partition: EFI/BOOT/BOOTX64.EFI (this kernel + stage0)
-#   p2 GBOSSYS      8 GiB FAT32: gbos/ as on the stick (super.img, hook.sh, firmware, ...)
+#   p2 GBOSSYS     12 GiB FAT32: gbos/ as on the stick (super.img, hook.sh, firmware, ...)
 #   p3 GBOS_META   64 MiB ext4: Android /metadata
 #   p4 GBOS_DATA   rest   ext4: Android /data
 # Nothing is written until the disk's serial number is typed (eMMC: the MMC serial, or its CID if that is empty or zero; SATA: the drive's serial). Every copied file is checked with
@@ -51,6 +51,29 @@ ask() { printf '%s' "$1" > $TTY; read -r REPLY < $TTY; echo "$1$REPLY" >> $L/ins
 # check SOURCE COPY: byte-for-byte compare (the page cache is dropped before verifying, so this re-reads the copy from the disk). Much
 # faster than hashing both files with busybox's software sha256 (that took minutes for the 5 GB system image).
 check() { cmp -s "$1" "$2" || die "verify failed: $2"; echo "ok $2" >> $L/install.log; }
+# super_check_stick: the stick's super.img against the sha256 its system.manifest lists, before it is copied. A damaged stick (Latitude
+# 5300, 2026-11-30: 507 MiB of zeroed blocks inside super.img) passed the size and header checks and the NVMe got the damage. Sets
+# SUPER_OK=1 when the hash matched. No manifest, or a manifest listing another size (stale, e.g. deploy_stick.sh --over-set): logged,
+# not checked. Same size but another hash: damage or a stale manifest, so it asks instead of refusing.
+SUPER_OK=0
+super_check_stick() {
+  _sw=$(awk '$1 == "f" && $4 == "super.img" { print $2 " " $3; exit }' $G/system.manifest 2>/dev/null)
+  _sz=$(stat -c %s $G/super.img 2>/dev/null || echo 0)
+  if [ -z "$_sw" ]; then echo "super.img: not in a system.manifest, checked by size and header only" >> $L/install.log; return 0; fi
+  if [ "${_sw#* }" != "$_sz" ]; then
+    echo "super.img: system.manifest lists ${_sw#* } bytes, the stick has $_sz (stale manifest), not hash-checked" >> $L/install.log; return 0
+  fi
+  say "  Checking the stick's system image (sha256, about a minute) ..."
+  _sg=$(sha256sum $G/super.img | cut -d' ' -f1)
+  if [ "$_sg" = "${_sw% *}" ]; then SUPER_OK=1; echo "ok super.img sha256 $_sg (stick, matches system.manifest)" >> $L/install.log; return 0; fi
+  say ""
+  say "The stick's system image does not match its system.manifest:"
+  say "  sha256 $_sg"
+  say "  listed ${_sw% *}"
+  say "The stick is probably damaged (write it again), or system.manifest is out of date."
+  ask "Type CONTINUE to copy it anyway, anything else cancels: "
+  [ "$REPLY" = CONTINUE ] || halt_here "Cancelled. The system image was not copied."
+}
 
 # Big items (system image, firmware, modules) are skipped on update when nothing about them changed since the last VERIFIED copy.
 # A "stamp" is a hash of an item's file names, sizes and modification times on the stick. It is saved on the SSD (gbos/.stamps/) only
@@ -79,10 +102,18 @@ m1_finish() {
 }
 is_skipped() { case " $SKIP " in *" $1 "*) return 0;; esac; return 1; }
 
-# Write the installed system's gbos.cfg from the stick's: it boots normally.
+# Write the installed system's gbos.cfg from the stick's: it boots normally. [DIR] = the installed gbos folder (tests).
+# The laptop's own settings are replaced. When they differ, the previous file is kept as gbos.cfg.before-update: the Updater app
+# (Settings > Experimental > Boot options) offers to set its options back (sysupdate.sh cfg-restore). A second Update with the same stick
+# keeps that copy, because the laptop's file then equals the new one.
 write_installed_cfg() {
-  grep -v -e '^MODE=' -e '^ACTION=' $G/gbos.cfg > /mnt/nsys/gbos/gbos.cfg
-  echo 'MODE=boot' >> /mnt/nsys/gbos/gbos.cfg
+  _wd=${1:-/mnt/nsys/gbos}
+  { grep -v -e '^MODE=' -e '^ACTION=' $G/gbos.cfg; echo 'MODE=boot'; } > "$_wd/gbos.cfg.part"
+  if [ -f "$_wd/gbos.cfg" ] && ! cmp -s "$_wd/gbos.cfg.part" "$_wd/gbos.cfg"; then
+    cp "$_wd/gbos.cfg" "$_wd/gbos.cfg.before-update" && say "  gbos.cfg: the laptop's boot options were kept (Updater app > Settings > Experimental can restore them)" \
+      || say "  could not save the previous gbos.cfg"
+  fi
+  mv -f "$_wd/gbos.cfg.part" "$_wd/gbos.cfg"
 }
 
 # Suppress kernel console printk mirroring so log messages are not echoed on screen
@@ -110,16 +141,21 @@ done
 # Cache the kernel in RAM and unmount the EFI partition so it does not keep the target disk busy
 mkdir -p /tmp && cp "$KERNEL" /tmp/BOOTX64.EFI && KERNEL=/tmp/BOOTX64.EFI
 umount /mnt/stickefi 2>/dev/null || true
-FILES="super.img super.layout hook.sh stick_fat.sh aidiag.sh native_zygote.sh early_patch.sh sensor_vendor_overlay.sh sensor_trial_diag.sh tablet_mode.sh hwdetect.sh sensordiag.sh mask_vendor_modules.sh apex_patch.sh crossystem bootdisk.img libkm_compat.so system_ext_manifest.xml soft_gk gbos_vminput sysupdate.sh sysupdate.pub"
+FILES="super.img super.layout hook.sh stick_fat.sh optimize.sh aidiag.sh native_zygote.sh early_patch.sh sensor_vendor_overlay.sh sensor_trial_diag.sh tablet_mode.sh hwdetect.sh sensordiag.sh sleepdiag.sh mask_vendor_modules.sh apex_patch.sh crossystem bootdisk.img libkm_compat.so system_ext_manifest.xml soft_gk gbos_vminput sysupdate.sh sysupdate.pub report.pub apps_install.sh phonehub_fix.sh phonehub-tool.jar ror_clear.sh"
 [ -f "$G/gbos_fp" ] && FILES="$FILES gbos_fp"
+# The open thermal HAL (thermal/build.sh, THERMAL_HAL=1 in gbos.cfg): optional, a build product that is not in git.
+[ -f "$G/gbos_thermal_hal" ] && FILES="$FILES gbos_thermal_hal"
 # The gbOS86 Updater app (updater-app/, docs/system-update.md): optional, installed by hook.sh at boot when present.
 [ -f "$G/gbos86-updater.apk" ] && FILES="$FILES gbos86-updater.apk"
+# The tagged gbos.cfg the Updater app's boot options read (deploy_stick.sh / make_gbos86_image.sh put it on the stick; sets carry it).
+[ -f "$G/gbos.cfg.default" ] && FILES="$FILES gbos.cfg.default"
 DIRS="firmware patched audio installer kmod modules surface ksu"
 # Optional, used at boot when present: sensors/, camera/ (calibration extracted from the Windows tuning files,
 # stick only, never in git: read by installer/bin/ipu6-camera-bridge.sh), thermal/ (hook.sh's Latitude 7320
 # thermal config), display/ (hook.sh's Latitude 7320 adaptive-brightness overlay and panel curve). Without camera/
-# and thermal/ an installed system silently booted without them.
-for d in sensors camera thermal display; do [ ! -d "$G/$d" ] || DIRS="$DIRS $d"; done
+# and thermal/ an installed system silently booted without them. ipu6hal/ (Latitude 7320 images: Intel's IPU6 HAL for
+# CAMERA_INTEL_HAL, read by installer/bin/ipu6-camera-bridge.sh): never part of a system update, so the install is its only way there.
+for d in sensors camera thermal display apps ipu6hal; do [ ! -d "$G/$d" ] || DIRS="$DIRS $d"; done
 for f in $FILES; do [ -f $G/$f ] || die "missing gbos/$f on the stick"; done
 for d in $DIRS; do [ -d $G/$d ] || die "missing gbos/$d/ on the stick"; done
 tool sfdisk --version > /dev/null 2>&1 || die "partitioning tools in gbos/installer/ don't run"
@@ -140,6 +176,117 @@ internal_efi() {
   [ -n "$_e" ] || _e=$(findfs LABEL=SYSTEM_DRV 2>/dev/null)
   echo "$_e"
 }
+# >>> grow_gbossys (tools/test_grow_gbossys.sh runs this block on loop devices)
+# Installs made before 2026-12-05 have an 8 GiB GBOSSYS. The Updater app needs a new Google build's super.img (~3.6 GiB) next to the
+# current one, which 8 GiB cannot hold, so Update (menu 1) offers to move GBOSSYS to a new 12 GiB partition: GBOS_DATA's ext4 gives
+# 12 GiB from its end (resize2fs; apps and data stay, nothing is moved to a new place on the disk), the new partition is made in that
+# space (label GBOSNEW while it fills), every file is copied and compared, then the labels swap (old: GBOSOLD, new: GBOSSYS) and the
+# old partition is removed (its 8 GiB become unallocated; on a dual-boot laptop Windows Disk Management can add them to C:).
+# GROW_GBOSSYS=0 in gbos.cfg never asks. A power cut at any step is finished by grow_resume at the next stick start.
+GROW_PART=25165824   # 12 GiB in 512-byte sectors
+gp_sys() { cat /sys/class/block/$(basename $1)/$2 2>/dev/null; }
+gp_disk() { echo /dev/$(basename "$(readlink -f /sys/class/block/$(basename $1)/..)"); }
+gp_find() { tool sfdisk -d $1 2>/dev/null | grep -E "start= *$2," | cut -d' ' -f1; }   # partition node starting at sector $2
+# partx -u updates the partitions the kernel knows, -a adds new ones (blockdev --rereadpt fails while the disk's EFI is mounted).
+# stage0's /dev is a tmpfs filled by mdev, which never fixes a node whose minor number changed when the kernel re-read the table
+# (sfdisk does that when nothing on the disk is mounted): drop this disk's partition nodes and let mdev make them again.
+gp_rescan() {
+  tool partx -u $1 >/dev/null 2>&1; tool partx -a $1 >/dev/null 2>&1; sleep 2
+  case $1 in *[0-9]) rm -f ${1}p[0-9]*;; *) rm -f ${1}[0-9]*;; esac
+  mdev -s 2>/dev/null
+}
+gp_delete() { # partition node: remove it from the GPT (its contents stay on the disk, unallocated)
+  _gd=$(gp_disk $1); _gn=$(gp_sys $1 partition)
+  [ -n "$_gn" ] && tool sfdisk --force --no-reread --delete $_gd $_gn >> $L/install.log 2>&1 && tool partx -d --nr $_gn $_gd >/dev/null 2>&1
+  gp_rescan $_gd
+}
+grow_resume() {
+  _o=$(findfs LABEL=GBOSOLD 2>/dev/null); _n=$(findfs LABEL=GBOSNEW 2>/dev/null); _s=$(findfs LABEL=GBOSSYS 2>/dev/null)
+  [ -n "$_o$_n" ] || return 0
+  if [ -z "$_s" ] && [ -n "$_n" ] && [ -n "$_o" ]; then
+    # GBOSNEW was complete and checked before the old one became GBOSOLD
+    say "Finishing the GBOSSYS move an earlier Update started ..."
+    tool fatlabel $_n GBOSSYS >> $L/install.log 2>&1 || die "could not label $_n GBOSSYS"
+    _s=$_n; _n=
+  fi
+  [ -n "$_s" ] && [ -n "$_o" ] && { gp_delete $_o; log "grow: removed the old GBOSSYS ($_o)"; }
+  [ -z "$_s" ] && [ -n "$_o" ] && [ -z "$_n" ] && { tool fatlabel $_o GBOSSYS >> $L/install.log 2>&1; log "grow: GBOSOLD relabelled GBOSSYS (no new copy)"; }
+  return 0
+}
+# $1 = GBOSSYS node (mounted rw at /mnt/nsys by the caller). Sets NSYS to the new partition when it grew; always leaves /mnt/nsys mounted rw.
+grow_gbossys() {
+  _ss=$(gp_sys $1 size); [ -n "$_ss" ] || return 0
+  [ $_ss -lt $(( GROW_PART - 2097152 )) ] || return 0          # already about 12 GiB
+  _gib=$(( _ss / 2097152 ))
+  [ "${GROW_GBOSSYS:-1}" = 0 ] && { say "  GBOSSYS is $_gib GiB (GROW_GBOSSYS=0: not grown)"; return 0; }
+  _d=$(gp_disk $1); _data=$(findfs LABEL=GBOS_DATA 2>/dev/null)
+  [ -n "$_data" ] && [ "$(gp_disk $_data)" = "$_d" ] || { say "  GBOSSYS is $_gib GiB; no GBOS_DATA on the same disk to take room from: not grown"; return 0; }
+  _dn=$(gp_sys $_data partition); _ds=$(gp_sys $_data start); _dz=$(gp_sys $_data size)
+  # room already made by an Update that lost power: a 12 GiB partition named GBOSSYS that is not $1, or free space right after GBOS_DATA
+  _new=$(tool sfdisk -d $_d 2>/dev/null | grep 'name="GBOSSYS"' | grep -E "size= *$GROW_PART," | cut -d' ' -f1 | grep -vx "$1" | head -n 1)
+  _next=$(tool sfdisk -d $_d 2>/dev/null | sed -n 's/.*start= *\([0-9]*\),.*/\1/p' | awk -v e=$(( _ds + _dz )) '$1 >= e' | sort -n | head -n 1)
+  [ -n "$_next" ] || _next=$(( $(cat /sys/block/$(basename $_d)/size) - 2048 ))
+  _gap=$(( _next - _ds - _dz ))
+  say ""
+  say "This laptop's gbOS system partition (GBOSSYS) is $_gib GiB. The Updater app needs 12 GiB to install new Google builds."
+  say "The stick can grow it now: Android's data partition gives 12 GiB from its end (apps, accounts and settings stay), a new"
+  say "12 GiB GBOSSYS is made there and every file is copied and checked. About 5 to 15 minutes. Keep the charger plugged in."
+  for _ps in ${GROW_PSU:-/sys/class/power_supply}/*; do
+    [ "$(cat $_ps/type 2>/dev/null)" = Battery ] && [ "$(cat $_ps/status 2>/dev/null)" = Discharging ] && { say "  The laptop runs on battery: not grown now (plug in the charger and run Update again)."; return 0; }
+  done
+  _c=$(sed -n 's/.*gbos_grow_confirm=\([^ ]*\).*/\1/p' /proc/cmdline)   # QEMU / loop-device tests only
+  if [ -n "$_c" ]; then REPLY=$_c; say "(answer taken from the kernel command line: $REPLY)"; else ask "Type GROW to grow it (anything else: update without growing): "; fi
+  [ "$REPLY" = GROW ] || { say "  not grown"; return 0; }
+  umount /mnt/nsys || die "cannot unmount GBOSSYS"
+  if [ -z "$_new" ] && [ $_gap -lt $GROW_PART ]; then
+    say "  checking GBOS_DATA (e2fsck) ..."
+    tool e2fsck -fp $_data >> $L/install.log 2>&1; [ $? -lt 4 ] || { mount -t vfat -o noatime $1 /mnt/nsys; say "  GBOS_DATA has errors e2fsck cannot fix by itself: not grown"; return 0; }
+    _bs=$(tool blkid -p -o export $_data 2>/dev/null | sed -n 's/^BLOCK_SIZE=//p'); [ -n "$_bs" ] || _bs=4096
+    _min=$(tool resize2fs -P $_data 2>/dev/null | sed -n 's/.*minimum size of the filesystem: *//p')
+    _nz=$(( (_dz - GROW_PART) / 2048 * 2048 ))
+    if [ -z "$_min" ] || [ $(( _min * _bs / 512 + 8388608 )) -gt $_nz ]; then
+      mount -t vfat -o noatime $1 /mnt/nsys; say "  GBOS_DATA needs 16 GiB free (12 GiB for GBOSSYS + 4 GiB to spare): not grown"; return 0
+    fi
+    say "  shrinking GBOS_DATA by 12 GiB (resize2fs: do not turn the laptop off) ..."
+    tool resize2fs $_data $(( _nz / 2 ))K >> $L/install.log 2>&1 || die "resize2fs failed (install.log); GBOSSYS is unchanged, run e2fsck on GBOS_DATA before using it"
+    tool e2fsck -fn $_data >> $L/install.log 2>&1 || die "GBOS_DATA fails e2fsck after resize2fs (install.log)"
+    echo ", $_nz" | tool sfdisk --force --no-reread -N $_dn $_d >> $L/install.log 2>&1 || die "sfdisk could not shrink the GBOS_DATA partition (its ext4 already fits: run Update again)"
+    gp_rescan $_d
+    _dz=$_nz
+  fi
+  if [ -z "$_new" ]; then
+    _ns=$(( (_ds + _dz + 2047) / 2048 * 2048 ))
+    echo "start=$_ns, size=$GROW_PART, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=\"GBOSSYS\"" \
+      | tool sfdisk --force --no-reread --append $_d >> $L/install.log 2>&1 || die "sfdisk could not add the new GBOSSYS partition (install.log)"
+    gp_rescan $_d
+    _new=$(gp_find $_d $_ns)
+  fi
+  for _i in 1 2 3 4 5; do [ -n "$_new" ] && [ -b "$_new" ] && break; gp_rescan $_d; _new=$(gp_find $_d $_ns); done
+  [ -n "$_new" ] && [ -b "$_new" ] || die "the new GBOSSYS partition did not appear"
+  _at=$(tool sfdisk --part-attrs $_d $(gp_sys $1 partition) 2>/dev/null)
+  [ -n "$_at" ] && tool sfdisk --part-attrs $_d $(gp_sys $_new partition) "$_at" >> $L/install.log 2>&1 && gp_rescan $_d
+  say "  copying GBOSSYS to the new 12 GiB partition ($_new) ..."
+  tool mkfs.fat -F 32 -n GBOSNEW $_new >> $L/install.log 2>&1 || die "mkfs.fat $_new failed"
+  mkdir -p /mnt/gsys
+  mount -t vfat -o ro $1 /mnt/nsys || die "mount GBOSSYS failed"
+  mount -t vfat -o noatime $_new /mnt/gsys || die "mount the new GBOSSYS failed"
+  cp -a /mnt/nsys/. /mnt/gsys/ >> $L/install.log 2>&1 || log "grow: cp reported errors (checked below)"
+  # every file must match, except unreadable old logs (FAT damage); this stick already saved the last 3 boots' logs
+  (cd /mnt/nsys && find . -type f) | while read -r _f; do
+    cmp -s "/mnt/nsys/$_f" "/mnt/gsys/$_f" && continue
+    case "$_f" in ./gbos/logs/*) echo "grow: log not copied: $_f" >> $L/install.log;; *) echo "grow: differs: $_f" >> $L/install.log; exit 1;; esac
+  done || die "the copy on the new partition differs (install.log); the old GBOSSYS is unchanged and still in use"
+  sync; umount /mnt/gsys /mnt/nsys
+  tool fatlabel $1 GBOSOLD >> $L/install.log 2>&1 || die "could not relabel the old GBOSSYS"
+  tool fatlabel $_new GBOSSYS >> $L/install.log 2>&1 || die "could not label the new GBOSSYS (run Update again: it finishes the switch)"
+  gp_delete $1
+  NSYS=$_new
+  mount -t vfat -o noatime $NSYS /mnt/nsys || die "mount the new GBOSSYS failed"
+  say "  GBOSSYS is now 12 GiB ($NSYS). The old $_gib GiB are unallocated space."
+  log "grow: GBOSSYS moved to $NSYS (12 GiB); GBOS_DATA $_data now $(( _dz / 2048 )) MiB"
+}
+# <<< grow_gbossys
+grow_resume
 NSYS=$(findfs LABEL=GBOSSYS 2>/dev/null)
 NEFI=$(internal_efi $NSYS)
 NDATA=$(findfs LABEL=GBOS_DATA 2>/dev/null)
@@ -178,7 +325,8 @@ if [ "${ACTION:-install}" = update ]; then
   mount -t vfat $NEFI /mnt/nefi || die "mount EFI failed"
   # A dual-boot install keeps its kernel in the machine's own EFI partition as EFI/gbos86/BOOTX64.EFI. An EFI partition that is not ours
   # (not labelled GBOS_EFI) without that file is some other OS's: never write to it.
-  SHARED_EFI=0; [ -f /mnt/nefi/EFI/gbos86/BOOTX64.EFI ] && SHARED_EFI=1
+  # An update that replaced the kernel in place (no room for two on a small ESP) and lost power can leave EFI/gbos86 without it.
+  SHARED_EFI=0; [ -f /mnt/nefi/EFI/gbos86/BOOTX64.EFI ] || [ -d /mnt/nefi/EFI/gbos86 ] && SHARED_EFI=1
   [ "$NEFI" = "$(findfs LABEL=GBOS_EFI 2>/dev/null)" ] || [ $SHARED_EFI = 1 ] || die "$NEFI is not a gbOS86 EFI partition (no EFI/gbos86/BOOTX64.EFI); nothing was changed"
   say "Saving the installed system's logs to the stick (gbos/logs/boot-$N/nvme-logs) ..."
   save_logs /mnt/nsys/gbos 3
@@ -202,18 +350,28 @@ if [ "${ACTION:-install}" = update ]; then
       [ "$REPLY" = DOWNGRADE ] || { umount /mnt/nefi /mnt/nsys 2>/dev/null; halt_here "Cancelled. Nothing was changed."; }
     fi
   fi
+  grow_gbossys $NSYS
   say "Updating the installed system (data is not touched) ..."
   SKIP=""
   for f in $FILES; do
     case " $STAMPED " in *" $f "*) if stamp_same $f; then SKIP="$SKIP $f"; say "  $f unchanged, skipped"; continue; fi;; esac
-    cmp -s $G/$f /mnt/nsys/gbos/$f || { say "  $f"; cp $G/$f /mnt/nsys/gbos/$f || die "copy $f failed"; }
+    cmp -s $G/$f /mnt/nsys/gbos/$f && continue
+    [ "$f" = super.img ] && super_check_stick
+    say "  $f"; cp $G/$f /mnt/nsys/gbos/$f || die "copy $f failed"
   done
   for d in $DIRS; do
     case " $STAMPED " in *" $d "*) if stamp_same $d; then SKIP="$SKIP $d"; say "  $d/ unchanged, skipped"; continue; fi;; esac
     say "  $d/"; rm -rf /mnt/nsys/gbos/$d; (cd "$G" && tar -cf - "$d") | (cd /mnt/nsys/gbos && tar -xf -) || cp -r "$G/$d" /mnt/nsys/gbos/ || die "copy $d/ failed"
   done
   if [ $SHARED_EFI = 1 ]; then
+    rm -f /mnt/nefi/EFI/gbos86/BOOTX64.NEW
     cmp -s $KERNEL /mnt/nefi/EFI/gbos86/BOOTX64.EFI || { say "  kernel (EFI/gbos86)"; cp $KERNEL /mnt/nefi/EFI/gbos86/BOOTX64.EFI || die "copy kernel failed"; }
+    # Windows-side boot menu helpers (Setup-Boot-Menu.bat installs rEFInd from the refind folder next to it).
+    for _w in Setup-Boot-Menu.bat Restart-to-gbOS86.bat Install-rEFInd-Theme.bat; do
+      [ -f "$G/$_w" ] && ! cmp -s "$G/$_w" /mnt/nefi/EFI/gbos86/$_w && cp "$G/$_w" /mnt/nefi/EFI/gbos86/ 2>/dev/null || true
+    done
+    rm -f /mnt/nefi/EFI/gbos86/Add-gbOS-to-Windows-BootMenu.bat /mnt/nefi/EFI/gbos86/gbos86ldr.efi
+    [ -d "$G/refind" ] && cp -r "$G/refind" /mnt/nefi/EFI/gbos86/ 2>/dev/null || true
   else
     cmp -s $KERNEL /mnt/nefi/EFI/BOOT/BOOTX64.EFI || { say "  kernel"; cp $KERNEL /mnt/nefi/EFI/BOOT/BOOTX64.EFI || die "copy kernel failed"; }
   fi
@@ -454,7 +612,7 @@ if [ "$INSTALL_MODE" = clean ]; then
   tool sfdisk --wipe always --wipe-partitions always $TD >> $L/install.log 2>&1 <<EOF || die "sfdisk failed"
 label: gpt
 size=512MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="GBOS_EFI"
-size=8GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
+size=12GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
 size=64MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_META"
 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_DATA"
 EOF
@@ -492,9 +650,9 @@ else
   mount -t vfat -o ro $TARGET_EFI /mnt/nefi || die "cannot mount the EFI system partition $TARGET_EFI"
   efi_free_kb=$(df -k /mnt/nefi | awk 'NR==2{print $4}'); umount /mnt/nefi
   [ "${efi_free_kb:-0}" -ge 45000 ] || die "the EFI system partition $TARGET_EFI has only $(( ${efi_free_kb:-0} / 1024 )) MB free; the kernel needs 40 MB"
-  [ $free_mb -ge 17000 ] || die "only about $(( free_mb / 1024 )) GB of unallocated space on $TD; dual-boot needs 17 GB (8 GB system + 8 GB data at least). Shrink a partition in Windows/Linux first."
+  [ $free_mb -ge 21000 ] || die "only about $(( free_mb / 1024 )) GB of unallocated space on $TD; dual-boot needs 21 GB (12 GB system + 8 GB data at least). Shrink a partition in Windows/Linux first."
 
-  say "This will add two partitions in the unallocated space (about $(( free_mb / 1024 )) GB): GBOSSYS (8 GiB) and GBOS_DATA (the rest)."
+  say "This will add two partitions in the unallocated space (about $(( free_mb / 1024 )) GB): GBOSSYS (12 GiB) and GBOS_DATA (the rest)."
   say "Nothing existing is erased or reformatted. The kernel goes to $TARGET_EFI as EFI/gbos86/BOOTX64.EFI (no other file there is touched)."
   say "To continue, type the serial number ($SERIAL) or 'yes' to proceed. Anything else cancels."
   CONFIRM=$(sed -n 's/.*gbos_install_confirm=\([^ ]*\).*/\1/p' /proc/cmdline)
@@ -506,7 +664,7 @@ else
   case "$REPLY" in "$SERIAL"|[yY]|[yY][eE][sS]) ;; *) halt_here "Cancelled. Nothing was written to $TD.";; esac
 
   tool sfdisk --force --no-reread --append $TD >> $L/install.log 2>&1 <<EOF || die "sfdisk failed to add the partitions (see install.log); the disk's existing partitions were not changed"
-size=8GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
+size=12GiB, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="GBOSSYS"
 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="GBOS_DATA"
 EOF
   tool partx -u $TD 2>/dev/null || partprobe $TD 2>/dev/null || blockdev --rereadpt $TD 2>/dev/null || true
@@ -587,7 +745,8 @@ say "Copying the kernel ..."
 if [ "$INSTALL_MODE" = dualboot ]; then
   mkdir -p /mnt/nefi/EFI/gbos86
   cp $KERNEL /mnt/nefi/EFI/gbos86/BOOTX64.EFI || die "copy BOOTX64.EFI failed"
-  [ -f "$G/Add-gbOS-to-Windows-BootMenu.bat" ] && cp "$G/Add-gbOS-to-Windows-BootMenu.bat" /mnt/nefi/EFI/gbos86/ 2>/dev/null || true
+  for _w in Setup-Boot-Menu.bat Restart-to-gbOS86.bat Install-rEFInd-Theme.bat; do [ -f "$G/$_w" ] && cp "$G/$_w" /mnt/nefi/EFI/gbos86/ 2>/dev/null || true; done
+  [ -d "$G/refind" ] && cp -r "$G/refind" /mnt/nefi/EFI/gbos86/ 2>/dev/null || true
 fi
 # The fallback path EFI/BOOT/BOOTX64.EFI belongs to the machine's other OS on a shared EFI partition: only a clean install owns it.
 if [ "$INSTALL_MODE" = clean ]; then
@@ -595,6 +754,7 @@ if [ "$INSTALL_MODE" = clean ]; then
 fi
 
 say "Copying system image (super.img) ..."
+super_check_stick
 copy_large_file "$G/super.img" "/mnt/nsys/gbos/super.img" "System Image"
 
 say "Copying system configuration and scripts ..."
@@ -656,7 +816,8 @@ for f in $FILES; do
     _sz_dst=$(stat -c %s "/mnt/nsys/gbos/super.img" 2>/dev/null || echo 0)
     [ "$_sz_src" = "$_sz_dst" ] || die "verify failed: super.img size mismatch ($_sz_dst != $_sz_src)"
     cmp -n 33554432 "$G/super.img" "/mnt/nsys/gbos/super.img" || die "verify failed: super.img header"
-    echo "ok super.img" >> $L/install.log
+    # A stick image that matched its manifest is compared in full, so the copy is known to be the listed image too.
+    if [ $SUPER_OK = 1 ]; then check "$G/super.img" "/mnt/nsys/gbos/super.img"; else echo "ok super.img" >> $L/install.log; fi
   else
     check $G/$f /mnt/nsys/gbos/$f
   fi

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the static helper binaries of the Surface Laptop 7 support in an amd64 Debian container:
+# Build the static IPTS and Surface helper binaries in an amd64 Debian container (IPTSD is shared by SL1/SL5/SL7):
 #   usb/surface/iptsd, usb/surface/iptsd-check-device   touchpad daemon: github.com/alex-lentz/iptsd (fork of linux-surface/iptsd with
 #       Surface Laptop 7 support) at a pinned commit, plus tools/iptsd/0004-... (Touchpad LiftGraceMs, by nierdal)
 #   usb/surface/surface-webcam                          userspace bridge daemon for Lunar Lake IPU7 raw sensor -> v4l2loopback
@@ -15,7 +15,8 @@ docker run --rm -i --platform linux/amd64 -v "$REPO:/repo" -e HOSTUID=$(id -u) -
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends g++ cmake meson ninja-build pkg-config libeigen3-dev libcli11-dev libmsgsl-dev git ca-certificates patch binutils file >/dev/null
+# make: cmake's default generator for fmt/spdlog (--no-install-recommends does not pull it in with g++)
+apt-get install -y -qq --no-install-recommends g++ make cmake meson ninja-build pkg-config libeigen3-dev libcli11-dev libmsgsl-dev git ca-certificates patch binutils file >/dev/null
 W=/tmp/iw; rm -rf $W; mkdir -p $W; cd $W; P=$W/prefix
 git clone -q --depth 1 -b 10.2.1 https://github.com/fmtlib/fmt
 git clone -q --depth 1 -b v1.14.1 https://github.com/gabime/spdlog

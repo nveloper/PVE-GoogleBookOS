@@ -39,42 +39,74 @@ public final class Feed {
     public final List<String> notes = new ArrayList<>();
 
     public static final class FeedException extends Exception {
-        FeedException(String m) { super(m); }
+        public FeedException(String m) { super(m); }
     }
 
     public Asset asset(String kind) { return assets.get(kind); }
 
     /**
-     * A Google build as people name it: "R5" from a version like CL3B.260622.276.R5, else the version, else "build N".
-     * Display only (the version comes from the signed feed or from the running system's ro.build.id).
+     * A Google build as the app names it: "build N" (the build number only grows), else the version, else "unknown".
+     * Not the version's ".R5"-style suffix: Google restarts it on each new branch (.276.R5 was followed by .286.R2), so a newer
+     * build could look older. Display only (the version comes from the signed feed or from the running system's ro.build.id).
      */
     public static String googleName(String version, long build) {
-        if (version != null) {
-            Matcher m = Pattern.compile(".*\\.(R[0-9]{1,3})").matcher(version);
-            if (m.matches()) return m.group(1);
-            if (!version.isEmpty()) return version;
-        }
-        return build > 0 ? "build " + build : "unknown";
+        if (build > 0) return "build " + build;
+        return version != null && !version.isEmpty() ? version : "unknown";
     }
     public String assetUrl(Asset a) { return url + a.file; }
     public boolean canRebuildSuper() { return googleZip != null && googleSuper != null && !googleParts.isEmpty(); }
-    public List<String> notes() { return Collections.unmodifiableList(notes); }
+    /** What the user reads: the notes without the "GBOS Update #N" line (that one names the update, see number()). */
+    public List<String> notes() {
+        List<String> r = new ArrayList<>(notes);
+        if (number() > 0) r.remove(0);
+        return Collections.unmodifiableList(r);
+    }
+
+    /**
+     * Main-repository updates are numbered "GBOS Update #1", "#2", ... (tools/publish_system_update.sh). The number travels as
+     * the first note line, not as a line of its own, because this parser rejects unknown lines and apps already on laptops
+     * (Updater 2.0) must keep reading the feed; they show it as the first note. 0 = no number (lab and older updates).
+     * seq stays what orders updates and names their files.
+     */
+    public long number() { return numberOf(notes.isEmpty() ? null : notes.get(0)); }
+    public static long numberOf(String note) {
+        if (note == null) return 0;
+        Matcher m = LABEL.matcher(note);
+        return m.matches() ? Long.parseLong(m.group(1)) : 0;
+    }
+    /** "GBOS Update #N", or "update SEQ" for an update without a number. */
+    public static String label(long seq, long number) { return number > 0 ? "GBOS Update #" + number : "update " + seq; }
+    /** The same at the start of a sentence: "GBOS Update #N" or "Update SEQ". */
+    public static String title(long seq, long number) { return number > 0 ? "GBOS Update #" + number : "Update " + seq; }
+    /** The same in a notification or the laptop card: "GBOS Update #N" or "gbOS86 update SEQ". */
+    public static String name(long seq, long number) { return number > 0 ? "GBOS Update #" + number : "gbOS86 update " + seq; }
+    public String label() { return label(seq, number()); }
+    public String title() { return title(seq, number()); }
+    public String name() { return name(seq, number()); }
 
     /** Checks the signature with the installed key (768 hex digits), then parses. */
     public static Feed parseSigned(byte[] file, String modulusHex) throws FeedException {
-        if (file.length < 100 || file.length > 65536) throw new FeedException("the update feed has a wrong size");
-        if (file[file.length - 1] != '\n') throw new FeedException("the update feed is cut off");
+        return parse(signedBody(file, modulusHex, "the update feed"));
+    }
+
+    /**
+     * The text before the last line "rsa3072-sha256 <signature>" once that signature checks out against the installed key (the
+     * format of every signed file the app reads: this feed, GoogleDelta's feed).
+     */
+    static String signedBody(byte[] file, String modulusHex, String what) throws FeedException {
+        if (file.length < 100 || file.length > 65536) throw new FeedException(what + " has a wrong size");
+        if (file[file.length - 1] != '\n') throw new FeedException(what + " is cut off");
         int last = file.length - 2;
         while (last >= 0 && file[last] != '\n') last--;
-        if (last < 0) throw new FeedException("the update feed is not signed");
+        if (last < 0) throw new FeedException(what + " is not signed");
         String sigLine = new String(file, last + 1, file.length - last - 2, StandardCharsets.US_ASCII);
         Matcher m = Pattern.compile("rsa3072-sha256 ([0-9a-f]{768})").matcher(sigLine);
-        if (!m.matches()) throw new FeedException("the update feed has no signature line");
+        if (!m.matches()) throw new FeedException(what + " has no signature line");
         byte[] body = new byte[last + 1];
         System.arraycopy(file, 0, body, 0, body.length);
         if (modulusHex == null || !Util.rsaVerify(body, m.group(1), modulusHex))
-            throw new FeedException("the update feed's signature is wrong (not signed with this laptop's update key)");
-        return parse(new String(body, StandardCharsets.US_ASCII));
+            throw new FeedException(what + "'s signature is wrong (not signed with this laptop's update key)");
+        return new String(body, StandardCharsets.US_ASCII);
     }
 
     private static final Pattern SEQ = Pattern.compile("[1-9][0-9]{0,11}");
@@ -84,6 +116,7 @@ public final class Feed {
     private static final Pattern URL = Pattern.compile("https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~%+-]+)*/");
     private static final Pattern GURL = Pattern.compile("https://dl\\.google\\.com(/[A-Za-z0-9._~%+-]+)+");
     private static final Pattern PART = Pattern.compile("[a-z][a-z0-9_]{0,30}");
+    private static final Pattern LABEL = Pattern.compile("GBOS Update #([1-9][0-9]{0,8})");
 
     static Feed parse(String text) throws FeedException {
         String[] lines = text.split("\n", -1);

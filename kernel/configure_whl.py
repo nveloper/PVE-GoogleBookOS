@@ -43,6 +43,9 @@ OVERRIDES = {
     # mic is on the codec (pin 0x12), so it works with this driver too.
     'SND_HDA_INTEL': 'y', 'SND_HDA_GENERIC': 'y', 'SND_HDA_CODEC_REALTEK': 'y', 'SND_HDA_CODEC_ALC269': 'y',
     'SND_HDA_CODEC_HDMI': 'y', 'SND_HDA_CODEC_HDMI_INTEL': 'y', 'SND_HDA_I915': 'y',
+    # Pin overrides from gbos.cfg (HDA_PINS, usb/hwdetect.sh): /sys/class/sound/hwCxDy/{user_pin_configs,reconfig}.
+    # The driver is built in, so its patch= / model= module options cannot be given through MODOPTS.
+    'SND_HDA_RECONFIG': 'y', 'SND_HDA_HWDEP': 'y',
     # Bluetooth: the 9560's Bluetooth is USB (8087:0aaa); Google's kernel only has PCIe Bluetooth.
     'BT_HCIBTUSB': 'm', 'BT_HCIBTUSB_AUTOSUSPEND': 'y',
     # KernelSU (tiann/KernelSU, GPL-2.0) built into the kernel: root for apps, driven by the
@@ -88,9 +91,16 @@ _y('PINCTRL_AMD', 'PINCTRL_INTEL', 'PINCTRL_SUNRISEPOINT', 'PINCTRL_ICELAKE', 'P
    'PINCTRL_METEORLAKE', 'PINCTRL_JASPERLAKE', 'PINCTRL_ELKHARTLAKE', 'PINCTRL_LAKEFIELD', 'PINCTRL_GEMINILAKE',
    'PINCTRL_BROXTON', 'PINCTRL_CEDARFORK', 'PINCTRL_EMMITSBURG', 'PINCTRL_LEWISBURG', 'PINCTRL_TIGERLAKE',
    'INTEL_PCH_THERMAL', 'SERIAL_8250_DW', 'SPI_PXA2XX', 'SPI_PXA2XX_PCI')
-_m('INTEL_ISH_HID', 'INTEL_ISH_HOST', 'HID_RMI', 'RMI4_CORE', 'RMI4_I2C', 'RMI4_SMB', 'RMI4_F11', 'RMI4_F12', 'RMI4_F30',
-   'MOUSE_PS2_SYNAPTICS', 'MOUSE_ELAN_I2C', 'MOUSE_SYNAPTICS_I2C', 'HID_SENSOR_HUB', 'I2C_I801', 'I2C_SMBUS',
+_m('INTEL_ISH_HID', 'INTEL_ISH_HOST', 'HID_RMI', 'RMI4_CORE', 'RMI4_I2C', 'RMI4_SMB',
+   'MOUSE_ELAN_I2C', 'MOUSE_SYNAPTICS_I2C', 'HID_SENSOR_HUB', 'I2C_I801', 'I2C_SMBUS',
    'HID_ALPS', 'HID_GOOGLE_HAMMER', 'INPUT_SPARSEKMAP')
+# PS/2 touchpad protocol extensions and RMI4 functions are bools built into psmouse / rmi4_core: =m is invalid for them (olddefconfig
+# warned "symbol value 'm' invalid"; Synaptics and F11/F12/F30 only came out as y through their Kconfig defaults). Elantech is off by
+# default: an Elan PS/2 pad then falls back to "PS/2 Logitech Wheel Mouse" (relative motion only, no two-finger scrolling, no
+# gestures), likely the ThinkPad X380 Yoga's (LEN2034; no synaptics: line in kmsg although MOUSE_PS2_SYNAPTICS=y). Pads that
+# offer SMBus host notify are then driven by elan_i2c over SMBus, which needs both *_SMBUS options (elantech.c warns otherwise).
+_y('MOUSE_PS2_SYNAPTICS', 'MOUSE_PS2_ELANTECH', 'MOUSE_PS2_ELANTECH_SMBUS', 'MOUSE_ELAN_I2C_SMBUS',
+   'RMI4_F11', 'RMI4_F12', 'RMI4_F30')
 # Accelerometer/gyro/ALS/hinge angle behind the Intel ISH sensor hub (2-in-1 auto-rotate): hid_sensor_hub loaded but no IIO sensor driver
 # was built (Latitude 5300 2-in-1 report: auto-rotate does not work).
 _y('IIO', 'IIO_BUFFER', 'IIO_TRIGGER', 'IIO_TRIGGERED_BUFFER', 'IIO_KFIFO_BUF')
@@ -111,12 +121,30 @@ _m('PINCTRL_INTEL_PLATFORM', 'SURFACE_AGGREGATOR', 'SURFACE_AGGREGATOR_REGISTRY'
    'BATTERY_SURFACE', 'CHARGER_SURFACE', 'SURFACE_PLATFORM_PROFILE', 'SENSORS_SURFACE_FAN', 'IWLMLD',
    'SND_SOC_RT1320_SDW', 'SND_SOC_RT721_SDCA_SDW')
 GENERIC['SERIAL_8250_RUNTIME_UARTS'] = '4'
+# Microsoft Surface Pro 5 (2017, Kaby Lake) and the other gen5/6 Surfaces, as in linux-surface's configs/surface-6.18.config:
+# SURFACE_ACPI_NOTIFY: battery/AC events come from the Surface Aggregator through ACPI (SAN), else no battery status;
+# SURFACE_GPE: lid wake (Pro 5 is in surface_gpe.c's DMI table); SOC_BUTTON_ARRAY + SURFACE_PRO3_BUTTON: power/volume buttons;
+# HID_IPTS: touchscreen + pen (drivers/hid/ipts, added by kernel/surface/apply.sh; iptsd in usb/surface reads it).
+_m('SURFACE_ACPI_NOTIFY', 'SURFACE_GPE', 'INPUT_SOC_BUTTON_ARRAY', 'SURFACE_PRO3_BUTTON', 'HID_IPTS')
+# Surface Laptop 1/2: integrated keyboard (ACPI MSHW0096) uses surface_kbd.
+# This is distinct from SURFACE_HID, which serves newer Surface generations.
+_m('SURFACE_KBD')
 # Intel Volume Management Device: with VMD on (many 11th gen+ laptops, no BIOS switch) the NVMe sits behind a VMD domain and is invisible
 # to the installer until this root-port driver is in the kernel (HP 14s-dq2509TU, Core i3-1115G4, 8086:9a0b).
 _y('VMD')
 # Laptop platform drivers (hotkeys, rfkill, fan/thermal, battery thresholds). The vendor menus gate the drivers.
 _y('X86_PLATFORM_DEVICES', 'X86_PLATFORM_DRIVERS_DELL', 'X86_PLATFORM_DRIVERS_HP', 'ACPI_VIDEO', 'RFKILL_INPUT')
-_m('INTEL_PMT_TELEMETRY', 'INTEL_PMT_CLASS')
+# INTEL_PMC_CORE (s2idle/S0ix residency and the substate blockers in debugfs) depends on INTEL_PMT_TELEMETRY, which depends on
+# INTEL_VSEC: with VSEC off all three were silently dropped (kernel #64 had no pmc_core; Latitude 7320 sleep work, 2026-11-29).
+_m('INTEL_VSEC', 'INTEL_PMT_TELEMETRY', 'INTEL_PMT_CLASS')
+# USB-C ports through the firmware's UCSI interface (ACPI USBC000/PNP0CA0; TYPEC_UCSI is built in): /sys/class/typec port roles,
+# partner and power data for Android's USB HAL. HDCP 2.x over the ME firmware (MEI client b638ab7e...) for i915 on external displays.
+# Both were absent through kernel #66 (Latitude 7320 boot 49: USBC000 and the HDCP MEI client had no driver).
+_m('UCSI_ACPI', 'INTEL_MEI_HDCP')
+# Side buttons of tablets and detachables that the firmware describes as a Windows button array (ACPI INT33D2/PNP0C40, GPIO
+# keys: volume up/down, rotation lock). Latitude 7320 Detachable: ueventd logged "Unable to find a module for acpi:INT33D2" through
+# kernel #68, so its volume buttons had no driver. gpio-keys (KEYBOARD_GPIO, built in) reports press and release, so a held key repeats.
+_m('INPUT_SOC_BUTTON_ARRAY')
 _m('DELL_LAPTOP', 'DELL_WMI', 'DELL_SMBIOS', 'DELL_WMI_DESCRIPTOR', 'THINKPAD_ACPI', 'HP_WMI', 'IDEAPAD_LAPTOP',
    'ASUS_WMI', 'ASUS_NB_WMI', 'ACER_WMI', 'SAMSUNG_LAPTOP', 'MSI_WMI', 'TOSHIBA_ACPI', 'SONY_LAPTOP',
    'FUJITSU_LAPTOP', 'PANASONIC_LAPTOP', 'LG_LAPTOP', 'INTEL_HID_EVENT', 'INTEL_VBTN', 'INTEL_WMI_SBL_FW_UPDATE',
@@ -134,7 +162,8 @@ _m('VIRTIO_NET', 'VIRTIO_BALLOON', 'VIRTIO_INPUT', 'VIRTIO_CONSOLE', 'HW_RANDOM_
 # Storage / card reader / webcam / ethernet
 _y('MMC', 'USB_VIDEO_CLASS')
 _m('MMC_SDHCI', 'MMC_SDHCI_PCI', 'MMC_REALTEK_PCI', 'MISC_RTSX_PCI', 'MISC_RTSX_USB', 'R8169', 'E1000E', 'IGC',
-   'IGB', 'R8152', 'USB_USBNET', 'USB_NET_CDCETHER', 'USB_RTL8152', 'USB_NET_AX88179_178A', 'USB_NET_CDC_NCM')
+   'IGB', 'R8152', 'USB_USBNET', 'USB_NET_CDCETHER', 'USB_RTL8152', 'USB_NET_AX88179_178A', 'USB_NET_CDC_NCM',
+   'USB_NET_RNDIS_HOST')
 # Intel IPU6 cameras (Latitude 7320: PCI 8086:9a19; front OVTI5678 and rear OVTI8856).
 # Board data and sensor/VCM wiring are applied by isa_emu_patch/camera_7320.py.
 # Android Camera3 integration and hardware frame capture remain separate requirements.
@@ -144,8 +173,15 @@ _m('IPU_BRIDGE', 'VIDEO_INTEL_IPU6', 'VIDEO_OV5675', 'VIDEO_OV8856', 'VIDEO_DW97
 # Audio: every common HDA codec, plus SOF for machines with DMIC/SoundWire (HDA is still preferred when it works).
 _m('SND_HDA_CODEC_CIRRUS', 'SND_HDA_CODEC_CS420X', 'SND_HDA_CODEC_CS421X', 'SND_HDA_CODEC_CS8409', 'SND_HDA_CODEC_CONEXANT',
    'SND_HDA_CODEC_SIGMATEL', 'SND_HDA_CODEC_VIA', 'SND_HDA_CODEC_ANALOG', 'SND_HDA_CODEC_CMEDIA', 'SND_HDA_CODEC_SI3054',
-   'SND_HDA_CODEC_SENARYTECH', 'SND_HDA_CODEC_CA0132', 'SND_HDA_SCODEC_CS35L41_I2C', 'SND_HDA_SCODEC_CS35L56_I2C',
+   'SND_HDA_CODEC_SENARYTECH', 'SND_HDA_CODEC_CA0132', 'SND_HDA_SCODEC_CS35L41_I2C', 'SND_HDA_SCODEC_CS35L41_SPI', 'SND_HDA_SCODEC_CS35L56_I2C',
    'SND_HDA_SCODEC_TAS2781_I2C', 'SND_HDA_SCODEC_COMPONENT')
+# The Cirrus amps (CS35L41: ACPI CSC3551, CS35L56: CSC3556) sit two or four to one ACPI node; serial-multi-instantiate creates their
+# I2C clients, and only then can the cs35l41/cs35l56-hda drivers above bind. Without it the speakers stay silent (issue 39: Lenovo 83KG,
+# "Found 2 CSC3556 on i2c", then ueventd "Unable to find a module for acpi:CSC3556").
+_m('SERIAL_MULTI_INSTANTIATE')
+# Samsung Galaxy Book4 Pro/Ultra, Book5 Pro 360: four MAX98390 amps on one ACPI node; the HDA side-codec driver comes from
+# kernel/max98390/apply.sh (issue 80). It selects SND_SOC_MAX98390 (regmap) and SND_HDA_SCODEC_MAX98390.
+_m('SND_HDA_SCODEC_MAX98390_I2C')
 _y('SND_SOC_SOF_TOPLEVEL', 'SND_SOC_SOF_INTEL_TOPLEVEL', 'SND_SOC_INTEL_MACH', 'SND_SOC_INTEL_USER_FRIENDLY_LONG_NAMES',
    'SND_SOC_SOF_HDA_LINK', 'SND_SOC_SOF_HDA_AUDIO_CODEC', 'SND_SOC_SOF_HDA_LINK_BASELINE')
 _m('SND_SOC_SOF_PCI', 'SND_SOC_SOF_ACPI', 'SND_SOC_SOF_INTEL_COMMON', 'SND_SOC_SOF_ICELAKE', 'SND_SOC_SOF_TIGERLAKE',
@@ -160,11 +196,29 @@ _m('SND_SOC_SOF_PCI', 'SND_SOC_SOF_ACPI', 'SND_SOC_SOF_INTEL_COMMON', 'SND_SOC_S
    'SND_SOC_RT1318_SDW', 'SND_SOC_RT712_SDCA_SDW', 'SND_SOC_RT722_SDCA_SDW', 'SND_SOC_MAX98357A', 'SND_SOC_MAX98373_I2C',
    'SND_SOC_MAX98390', 'SND_SOC_CS42L42', 'SND_SOC_ES8336', 'SND_SOC_NAU8825', 'SND_SOC_DA7219', 'SND_SOC_RT1011',
    'SND_SOC_RT1015', 'SND_SOC_RT1015P', 'SND_SOC_TAS2562')
+# AMD built-in microphones: the DMICs hang off the audio coprocessor (ACP, PCI 1022:15e2), not the HDA codec, and register as their
+# own ASoC card next to the HDA one (issue 39, Ryzen AI 7 350 / ACP 7.x: "pci devices without a driver" listed 1022:15e2).
+# snd_acp_config (SND_AMD_ACP_CONFIG) decides per platform which driver takes the ACP:
+#   Renoir/Cezanne/Lucienne (rev 0x01):   snd_rn_pci_acp3x + snd_acp3x_rn (card "acp")
+#   Rembrandt/Phoenix (rev 0x6x):         snd_pci_acp6x + snd_acp6x_mach (card "acp6x", DMI quirk table)
+#   ACP 6.3 (rev 0x63), and ACP 7.x whose BIOS sets acp-audio-config-flag to 0: snd_pci_ps + snd_ps_mach (card "acp63")
+#   ACP 7.x (rev 0x70-0x72) without that ACPI property (FLAG_AMD_LEGACY_ONLY_DMIC): snd_acp_pci + snd_acp_legacy_mach ("acp-pdm-mach")
+# usb/audio/gen_config.sh points InternalMic at that card's DMIC PCM. SoundWire AMD (SOUNDWIRE_AMD) stays off: DMIC only.
+_m('SND_AMD_ACP_CONFIG', 'SND_SOC_AMD_RENOIR', 'SND_SOC_AMD_RENOIR_MACH', 'SND_SOC_AMD_ACP6x', 'SND_SOC_AMD_YC_MACH',
+   'SND_SOC_AMD_ACP63_TOPLEVEL', 'SND_SOC_AMD_PS', 'SND_SOC_AMD_PS_MACH',
+   'SND_SOC_AMD_ACP_COMMON', 'SND_SOC_AMD_ACP_PCI', 'SND_AMD_ASOC_RENOIR', 'SND_AMD_ASOC_REMBRANDT', 'SND_AMD_ASOC_ACP63',
+   'SND_AMD_ASOC_ACP70', 'SND_SOC_AMD_LEGACY_MACH')
 
 # These must come out exactly as requested after olddefconfig.
 REQUIRED = ['DRM_I915', 'TRIM_UNUSED_KSYMS', 'MODULE_SIG_PROTECT', 'ANDROID_BINDER_IPC', 'BLK_DEV_NVME',
             'KSU', 'VMD', 'IPU_BRIDGE', 'VIDEO_INTEL_IPU6', 'VIDEO_OV5675', 'VIDEO_OV8856', 'VIDEO_DW9714',
-            'INTEL_SKL_INT3472', 'GPIO_TPS68470', 'REGULATOR_TPS68470', 'COMMON_CLK_TPS68470']
+            'INTEL_SKL_INT3472', 'GPIO_TPS68470', 'REGULATOR_TPS68470', 'COMMON_CLK_TPS68470',
+            'SND_SOC_AMD_RENOIR_MACH', 'SND_SOC_AMD_YC_MACH', 'SND_SOC_AMD_PS', 'SND_SOC_AMD_PS_MACH',
+            'SND_SOC_AMD_ACP_PCI', 'SND_AMD_ASOC_ACP70', 'SND_SOC_AMD_LEGACY_MACH', 'SERIAL_MULTI_INSTANTIATE',
+            'MOUSE_PS2_ELANTECH', 'MOUSE_PS2_ELANTECH_SMBUS', 'MOUSE_ELAN_I2C_SMBUS',
+            'SND_HDA_SCODEC_MAX98390_I2C', 'SURFACE_KBD',
+            'INTEL_VSEC', 'INTEL_PMT_TELEMETRY', 'INTEL_PMC_CORE',
+            'UCSI_ACPI', 'INTEL_MEI_HDCP']
 
 
 def parse(text):

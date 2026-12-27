@@ -29,7 +29,7 @@ grep -q '^  gbos_fat_boot_check "\$DEV" /gbos "\$L"$' "$U/hook.sh" || fail "hook
 grep -q '^  gbos_fat_start_shutdown_watch "\$DEV" /gbos "\$L"$' "$U/hook.sh" || fail "hook.sh: no shutdown watcher"
 # the fake boot disk must not be a read-write loop on the volume (its open backing file made every read-only remount EBUSY)
 grep -q '^  \[ "\${BOOTDISK_RAM:-1}" != 0 \] && mkdir -p /tmp && cp \$G/bootdisk.img /tmp/bootdisk.img 2>/dev/null && _bdi=/tmp/bootdisk.img$' "$U/hook.sh" \
-  && grep -q '^  losetup -P /dev/loop6 \$_bdi; ' "$U/hook.sh" && ! grep -q 'losetup -P /dev/loop6 \$G/' "$U/hook.sh" || fail "hook.sh: bootdisk not looped from RAM"
+  && grep -q '^  losetup -P /dev/loop6 \$_bdi\($\|; \)' "$U/hook.sh" && ! grep -q 'losetup -P /dev/loop6 \$G/' "$U/hook.sh" || fail "hook.sh: bootdisk not looped from RAM"
 grep -q 'gbos_fat_release "\$DEV" /gbos "\$L"; "\$1" -f; }$' "$U/install.sh" || fail "install.sh: fat_off does not pass the log dir"
 [ "$(grep -n 'gbos_fat_boot_check "\$DEV"' "$U/hook.sh" | cut -d: -f1)" -lt "$(grep -n '^gbos_bind_patches() {' "$U/hook.sh" | cut -d: -f1)" ] \
   || fail "the FAT check must run before hook.sh starts binding and writing"
@@ -176,7 +176,12 @@ bootcheck "$TMP/sda2"; grep -q 'FAT-CHECK .*previous shutdown clean; fsck not ne
 FAT_FSCK=1; bootcheck "$TMP/sda2"; unset FAT_FSCK   # mounted volumes always carry the flag the kernel set at mount: reported, not cleared
 grep -q "previous shutdown clean; fsck.fat -n: no errors besides the dirty flag (set by this boot's mount; the read-only remount at shutdown clears it)$" "$LOG" \
   || { cat "$LOG"; fail "FAT_FSCK=1 on a clean boot"; }
-[ "$GBOS_FAT_CLEAR" = 0 ] || fail "scheduled clearing the flag of a volume that was clean at mount (the kernel does it)"
+# clean at mount: the kernel's read-only remount clears the flag; when no remount is possible (an in-use read-write loop) the watcher must
+[ "$GBOS_FAT_CLEAR" = 1 ] || fail "a volume clean at mount is not allowed to be cleared at shutdown"
+cp "$TMP/l32" "$TMP/sda2"; FAT_FSCK=1; bootcheck "$TMP/sda2"; unset FAT_FSCK
+grep -q 'previous shutdown clean; fsck.fat -n rc=1: PROBLEMS FOUND' "$LOG" && [ "$GBOS_FAT_CLEAR" = 0 ] || { cat "$LOG"; fail "clean at mount but fsck found problems: must not clear"; }
+cp "$TMP/d32" "$TMP/sda2"; FAT_CLEAR_DIRTY=0; bootcheck "$TMP/sda2"; unset FAT_CLEAR_DIRTY
+[ "$GBOS_FAT_CLEAR" = 0 ] || fail "FAT_CLEAR_DIRTY=0 on a volume clean at mount"
 cp "$TMP/f32" "$TMP/sdb1"; echo "FAT-fs (sdb1): Volume was not properly unmounted." > "$DM"
 mkdir -p "$TMP/g2/installer/bin"; G=$TMP/g2; bootcheck "$TMP/sdb1"; G=$TMP/g
 grep -q 'fsck skipped (gbos/installer/bin/fsck.fat missing)$' "$LOG" || fail "missing fsck.fat"
@@ -192,6 +197,9 @@ prevcase 1 'its shutdown step never started'
 grep -q 'previous boot (boot-6): no fat-shutdown.txt' "$TMP/prev" || fail "no fat-shutdown.txt not reported"
 echo 'armed at boot: remount /gbos (/dev/sda2) read-only at init'"'"'s unmount step; clear the dirty flag then: yes (kmsg copier: 1 2)' > "$P6/fat-shutdown.txt"
 printf '14,1,1,-,caller=T1;init: sync() before umount...\n5,2,2,-,caller=T9;gbos-fat: shutdown: init reached its unmount step at 313.731 s; stopping\0\0\0' > "$P6/kmsg.log"
+# the remount path writes its status before the remount; after an in-use loop's clear, a reboot() can cut the report off
+prevcase 0 'it left the volume clean; its shutdown report did not reach the disk'
+echo 'shutdown step at 313.731 s: uptime 313.70 s: kmsg.log 100 bytes, kmsg copier cat alive, superblock rw' >> "$P6/fat-shutdown.txt"
 prevcase 0 'it left the volume read-only and clean'
 grep -q '^  armed at boot: ' "$TMP/prev" && grep -q '^  end of its kmsg.log: gbos-fat: shutdown: init reached its unmount step at 313.731 s; stopping$' "$TMP/prev" \
   || { cat "$TMP/prev"; fail "previous shutdown details"; }
@@ -289,9 +297,11 @@ case $a in
          case $4 in remount,ro) [ ! -e "$FAKE_MOUNT_FAIL" ] || { echo "mount: mounting $5 on $6 failed: Device or resource busy" >&2; exit 1; }
                                 sed -i 's/ - vfat \([^ ]*\) rw,/ - vfat \1 ro,/' "$FAKE_MI";;
                     remount,rw) sed -i 's/ - vfat \([^ ]*\) ro,/ - vfat \1 rw,/' "$FAKE_MI";; esac;;
-  losetup) echo "losetup $*" >> "$FAKE_MOUNTS"; rm -rf "$FAKE_SYS/block/${2##*/}/loop";;
+  losetup) echo "losetup $*" >> "$FAKE_MOUNTS"   # a loop still in use (mounted) only gets autoclear: success, and it stays (kernel loop_clr_fd)
+           [ -e "$FAKE_SYS/block/${2##*/}/busy" ] || rm -rf "$FAKE_SYS/block/${2##*/}/loop";;
   mknod) ;;
-  sync) echo "sync $*" >> "${FAKE_SYNCS:-/dev/null}";;
+  sync) echo "sync $*" >> "${FAKE_SYNCS:-/dev/null}"
+        [ -z "${FAKE_SYNC_SNAP:-}" ] || [ ! -f "$FAKE_SYNC_SNAP" ] || cp "$FAKE_SYNC_SNAP" "$FAKE_SYNC_SNAP.at-sync";;
   dmesg) cat "${FAKE_DMESG:-/dev/null}";;
   *) exec ${REAL_BB:+"$REAL_BB"} "$a" "$@";;
 esac
@@ -423,6 +433,85 @@ GBOS_FAT_BB=; unset GBOS_FAT_RETRIES FAT_SHUTDOWN_SYSRQ
 [ ! -s "$RT/proc/sysrq-trigger" ] && grep -q '^no emergency remount (FAT_SHUTDOWN_SYSRQ=0)$' "$LD/fat-shutdown.txt" || fail "FAT_SHUTDOWN_SYSRQ=0"
 ok "emergency remount: waits for the kworker; FAT_SHUTDOWN_SYSRQ=0 skips it"
 
+# --- the dual-boot install (NVMe boots 1-5, 2026-11-30..12-01): /metadata is gbos/metadata.img on loop12, mounted until reboot() (init
+# unmounts only /dev/block/* mounts), so the remount can only fail with EBUSY and the volume stayed dirty: Windows checked it at every
+# start. With nothing else writing, the volume is synced and the flag cleared while it is still read-write; no remount is tried.
+mkloop12() { mkdir -p "$RT/sys/block/loop12/loop"; echo 0 > "$RT/sys/block/loop12/ro"; echo 7:12 > "$RT/sys/block/loop12/dev"
+  echo "$MP/gbos/metadata.img" > "$RT/sys/block/loop12/loop/backing_file"; : > "$RT/sys/block/loop12/busy"; }
+pinned_case() { # CLEAR(0|1) [writer: keep pid 4242's logcat fd open for writing] [noreport: no fat-shutdown.txt yet]
+  rm -f "$FAKE_MOUNTS" "$TMP/syncs"; mkrt; mkloop12; [ "${2:-}" = writer ] || rm -f "$RT/proc/4242/fd/5"; rm -rf "$LD"; mkdir -p "$LD"
+  [ "${3:-}" = noreport ] || echo "armed at boot: remount $MP (/dev/sda2) read-only at init's unmount step; clear the dirty flag then: yes" > "$LD/fat-shutdown.txt"
+  [ "${2:-}" = writer ] && : > "$FAKE_MOUNT_FAIL" || rm -f "$FAKE_MOUNT_FAIL"
+  _prc=0; GBOS_FAT_BB=$TMP/fakebb GBOS_FAT_RETRIES=2; export FAKE_SYNCS=$TMP/syncs
+  gbos_fat_finish /dev/sda2 "$MP" "$LD/fat-shutdown.txt" "$RT/proc" "$RT/sys" "$RT/blk" "$RT" "$1" 4>"$TMP/kmsg.out" || _prc=$?
+  GBOS_FAT_BB=; unset GBOS_FAT_RETRIES FAKE_SYNCS
+}
+pinned_case 1
+[ $_prc = 0 ] || { cat "$LD/fat-shutdown.txt" "$TMP/kmsg.out"; fail "in-use loop only: reported failure"; }
+[ "$(gbos_fat_byte "$TMP/blk" 65)" = 0 ] || fail "in-use loop only: dirty flag not cleared"
+grep -q "^losetup -d $RT/loop12\$" "$FAKE_MOUNTS" || fail "in-use loop: not tried to detach: $(cat "$FAKE_MOUNTS")"
+! grep -q 'remount,ro' "$FAKE_MOUNTS" || fail "in-use loop: a remount was tried (EBUSY for sure; the retries outlast init's way to reboot()): $(cat "$FAKE_MOUNTS")"
+grep -q "^sync -f $MP\$" "$TMP/syncs" 2>/dev/null || fail "in-use loop: the volume was not synced before the flag was cleared"
+grep -q "^no read-only remount: loop12 ($MP/gbos/metadata.img) is in use and nothing else writes: synced, dirty flag cleared, $MP stays read-write\$" "$LD/fat-shutdown.txt" \
+  || { cat "$LD/fat-shutdown.txt"; fail "in-use loop: fat-shutdown.txt line"; }
+grep -q "^<5>gbos-fat: $MP is clean but read-write (in use: loop12 $MP/gbos/metadata.img): synced, dirty flag cleared\$" "$TMP/kmsg.out" \
+  || { cat "$TMP/kmsg.out"; fail "in-use loop: kmsg line"; }
+# the kmsg copier was just killed: its log file is still open for a moment
+( sleep 0.2; rm -f "$RT/proc/4242/fd/5" ) & pinned_case 1 writer; wait $!
+[ $_prc = 0 ] && [ "$(gbos_fat_byte "$TMP/blk" 65)" = 0 ] || { cat "$LD/fat-shutdown.txt"; fail "in-use loop and a writer that goes away: not cleared"; }
+pinned_case 0
+[ $_prc != 0 ] && [ "$(gbos_fat_byte "$TMP/blk" 65)" = 1 ] || fail "in-use loop, CLEAR=0: the flag must stay set"
+grep -q "^no read-only remount: loop12 ($MP/gbos/metadata.img) is in use; the dirty flag stays set (the boot check did not allow clearing it)\$" "$LD/fat-shutdown.txt" \
+  || { cat "$LD/fat-shutdown.txt"; fail "in-use loop, CLEAR=0: fat-shutdown.txt line"; }
+pinned_case 1 writer
+[ $_prc != 0 ] && [ "$(gbos_fat_byte "$TMP/blk" 65)" = 1 ] || fail "in-use loop plus a process writing: the flag must stay set"
+grep -q '^no emergency remount (a read-write loop device still uses the volume)$' "$LD/fat-shutdown.txt" && [ "$(grep -c 'remount,ro' "$FAKE_MOUNTS")" = 2 ] \
+  || { cat "$LD/fat-shutdown.txt" "$FAKE_MOUNTS"; fail "in-use loop plus a writer: the old path (retries, report)"; }
+# the report is appended after the clear only inside the cluster the file already ends in: with no file (no cluster) it is not written
+pinned_case 1 '' noreport
+[ $_prc = 0 ] && [ "$(gbos_fat_byte "$TMP/blk" 65)" = 0 ] && [ ! -e "$LD/fat-shutdown.txt" ] \
+  && grep -q "^<4>gbos-fat: report not written to $LD/fat-shutdown.txt: it would need a new cluster after the flag was cleared\$" "$TMP/kmsg.out" \
+  || { cat "$TMP/kmsg.out"; fail "in-use loop, no room for the report: cleared, nothing written, said in kmsg"; }
+# the next boot finds it clean and says how
+pinned_case 1; mkdir -p "$TMP/logs/boot-8"; cp "$LD/fat-shutdown.txt" "$TMP/logs/boot-8/fat-shutdown.txt"
+gbos_fat_prev_shutdown "$TMP/logs/boot-9" 0 > "$TMP/prev"
+grep -q '^=> it left the volume clean but read-write (an in-use loop: no remount possible); synced first$' "$TMP/prev" || { cat "$TMP/prev"; fail "next boot: in-use loop verdict"; }
+rm -rf "$TMP/logs/boot-8"
+ok "in-use read-write loop (dual-boot /metadata): no remount, synced, flag cleared; not with CLEAR=0 or another writer; next boot's verdict"
+# The same through the watcher, against init's clock. Init calls reboot() ~150 ms after its "sync() before umount" line (NVMe boot 40:
+# marker 251.370 s, apexes unmounted and the process list at 251.416 s, then only sync() and a 100 ms sleep), and every close of a file
+# on the volume sleeps 100 ms ("flush"). Boots 37, 38 and 40 wrote the shutdown status and the "dirty flag cleared" line first and never
+# reached the clear: every gbOS-to-gbOS restart since 2026-12-02 mounted the volume dirty. Nothing may be written to it before the clear.
+rm -f "$FAKE_MOUNTS" "$FAKE_MOUNT_FAIL" "$TMP/kmsg" "$TMP/kmsg.out" "$TMP/syncs"; mkfifo "$TMP/kmsg"; rm -rf "$LD"; mkdir -p "$LD"
+mkrt; mkloop12; rm -rf "$RT/sys/block/loop6"; rm -f "$RT/proc/4242/fd/5"   # only the in-use loop12; init stopped the logcat writer
+setbyte "$TMP/blk" 13 8   # GBOSSYS's 4 KB clusters (this 64 MB test image has 512 B ones): room for the report after the clear
+sleep 300 & SUB=$!; sleep 300 & CAT=$!; PIDS="$PIDS $SUB $CAT"
+rm -rf "$GBOS_PROC"; mkp "$CAT" '/gbos/busybox\000cat\000' busybox "$SUB"
+: > "$LOG"; export FAKE_SYNCS=$TMP/syncs FAKE_SYNC_SNAP=$LD/fat-shutdown.txt
+GBOS_FAT_BB=$TMP/fakebb GBOS_KMSG=$TMP/kmsg GBOS_KMSG_OUT=$TMP/kmsg.out GBOS_FAT_ERR=$TMP/watch.err GBOS_FAT_RETRIES=3 GBOS_FAT_RT=$RT \
+  GBOS_FAT_RT_MOUNT=0 GBOS_FAT_CLEAR=1 GBOS_SYS=$RT/sys
+gbos_fat_start_shutdown_watch /dev/sda2 "$MP" "$LD"
+GBOS_FAT_BB=; GBOS_FAT_RT=/nonexistent; GBOS_SYS=/nonexistent; unset GBOS_KMSG GBOS_KMSG_OUT GBOS_FAT_ERR GBOS_FAT_RETRIES GBOS_FAT_CLEAR
+cp "$LD/fat-shutdown.txt" "$TMP/armed"
+exec 7>"$TMP/kmsg"; printf '14,12,251370000,-,caller=T1;init: sync() before umount...\n' >&7
+waitfor 'grep -q "^<[35]>gbos-fat: .*\(is clean but read-write\|FAILED\|stays\)" "$TMP/kmsg.out"' || { cat "$TMP/kmsg.out" "$TMP/watch.err"; fail "in-use loop watcher: no result"; }
+sleep 0.3; exec 7>&-; unset FAKE_SYNCS FAKE_SYNC_SNAP
+[ -f "$LD/fat-shutdown.txt.at-sync" ] || fail "in-use loop watcher: no sync before the clear"
+cmp -s "$TMP/armed" "$LD/fat-shutdown.txt.at-sync" \
+  || { diff "$TMP/armed" "$LD/fat-shutdown.txt.at-sync"; fail "in-use loop watcher: wrote to the volume before clearing the flag (each close sleeps 100 ms; reboot() comes first)"; }
+[ "$(gbos_fat_byte "$TMP/blk" 65)" = 0 ] || fail "in-use loop watcher: flag not cleared"
+grep -q "^shutdown step at 251.370 s: uptime ? s: kmsg.log ? bytes, kmsg copier cat alive, superblock rw$" "$LD/fat-shutdown.txt" \
+  && grep -q "^no read-only remount: loop12 ($MP/gbos/metadata.img) is in use and nothing else writes: synced, dirty flag cleared, $MP stays read-write\$" "$LD/fat-shutdown.txt" \
+  || { cat "$LD/fat-shutdown.txt"; fail "in-use loop watcher: the report written after the clear"; }
+waitfor '! alive "$CAT" && ! alive "$SUB"' || fail "in-use loop watcher: the kmsg copier is still running"
+ok "in-use loop through the watcher: the flag is cleared before anything is written to the volume (init's reboot() comes ~150 ms after its marker)"
+# a FAT error made the volume read-only during the boot: the dirty flag the kernel left must stay, whatever the boot check allowed
+watch_case 0 1 ro
+grep -q "^<5>gbos-fat: shutdown: .*, leaving the dirty flag as it is; $MP is ALREADY read-only (a FAT error earlier this boot?) (end of this log)$" "$TMP/kmsg.out" \
+  || { cat "$TMP/kmsg.out"; fail "already read-only, CLEAR=1: start line"; }
+[ "$(gbos_fat_byte "$TMP/blk" 65)" = 1 ] || fail "already read-only (FAT error this boot), CLEAR=1: the flag was cleared"
+ok "a volume a FAT error made read-only keeps its dirty flag even when the boot check allowed clearing"
+
 # --- install.sh's fat_off: release before reboot (stubbed reboot)
 sleep 300 & SUB=$!; sleep 300 & CAT=$!; PIDS="$PIDS $SUB $CAT"
 rm -rf "$GBOS_PROC"; mkp "$CAT" '/gbos/busybox\000cat\000' busybox "$SUB"
@@ -516,7 +605,8 @@ i=0; until grep -q 'gbos-fat: /gbos is read-only\|FAILED' /r/kmsg.out 2>/dev/nul
 grep -q '^<5>gbos-fat: /gbos is read-only (remount, dirty flag cleared, mountinfo: ro)$' /r/kmsg.out || fail "watcher result"
 grep -q "^<5>gbos-fat: detached read-write ${LB##*/} (/gbos/gbos/bootdisk.img)$" /r/kmsg.out || fail "rw loop not detached"
 [ "$(st)" = 0 ] || fail "flag still set"
-[ "$(wc -l < $G/logs/boot-2/fat-shutdown.txt)" = 1 ] || fail "fat-shutdown.txt has more than the armed line"
+[ -z "$(grep -v -e '^armed at boot: ' -e '^shutdown step at ' -e '^  open for writing: ' -e '^  read-write loop device: ' $G/logs/boot-2/fat-shutdown.txt)" ] \
+  || fail "fat-shutdown.txt has more than the armed and status lines"
 grep ' /r/gbos ' /proc/self/mountinfo | grep -q ' - vfat [^ ]* ro,' || fail "not read-only"
 umount -l /r/.gbos-fat/proc /r/.gbos-fat/sys 2>/dev/null || :; umount -l /r/.gbos-fat 2>/dev/null || :
 umount /r/gbos || umount -l /r/gbos
@@ -524,12 +614,54 @@ $L /u/installer/bin/fsck.fat -n "$D" > /tmp/o 2>&1 || { cat /tmp/o; fail "fsck a
 mount -t vfat -o ro "$D" /mnt; [ "$(cat /mnt/gbos/logs/boot-2/late.txt)" = late ] || fail "data lost"; umount /mnt
 echo KERNEL-E2E-OK
 EOF
-  for k in k k2; do
+  # The dual-boot install's /metadata: a filesystem mounted from a read-write loop on gbos/metadata.img stays in use until reboot(). The
+  # watcher clears the flag with the volume still read-write; the loop keeps writing; then "reboot()" (no unmount): the volume as it is
+  # on disk must have the flag clear and pass fsck.
+  cat > "$TMP/k4.sh" <<'EOF'
+set -eu
+fail() { echo "FAIL (kernel in-use loop): $*" >&2; cat /tmp/kmsg.out /r/gbos/gbos/logs/boot-1/fat-shutdown.txt >&2 2>/dev/null; exit 1; }
+D=; LM=; W=
+cleanup() { [ -z "$W" ] || kill $W 2>/dev/null; umount /r/.rt/proc 2>/dev/null; umount /r/.rt/sys 2>/dev/null; umount /meta 2>/dev/null
+  [ -z "$LM" ] || losetup -d "$LM" 2>/dev/null; umount /r/gbos 2>/dev/null; [ -z "$D" ] || losetup -d "$D" 2>/dev/null; }
+trap 'rc=$?; set +e; cleanup; exit $rc' EXIT   # a failed run must not leave loop devices attached in the (shared) kernel
+L="/u/installer/lib/ld-musl-x86_64.so.1 --library-path /u/installer/lib"
+st() { od -A n -t u1 -j 65 -N 1 "$1" | tr -d ' '; }
+cd /tmp; dd if=/dev/zero of=img bs=1M count=64 2>/dev/null; $L /u/installer/bin/mkfs.fat -F 32 img >/dev/null
+D=$(losetup -f); losetup "$D" img; mkdir -p /r/gbos /meta /tmp/nodes
+mount -t vfat -o rw,flush,umask=000 "$D" /r/gbos                                     # clean at mount
+mkdir -p /r/gbos/gbos/logs/boot-1; dd if=/dev/zero of=/r/gbos/gbos/metadata.img bs=1M count=8 2>/dev/null
+$L /u/installer/bin/mkfs.fat /r/gbos/gbos/metadata.img >/dev/null
+LM=$(losetup -f); losetup "$LM" /r/gbos/gbos/metadata.img; mount -t vfat "$LM" /meta; echo a > /meta/a; sync
+[ "$(st "$D")" = 1 ] || fail "rw mount did not set the dirty flag"
+# after switch_root: a root with only the volume and the watcher's runtime dir (proc, sysfs, the block node, a null device): no /bin, /dev
+mkdir -p /r/.rt/proc /r/.rt/sys; mount -t proc proc /r/.rt/proc; mount -t sysfs sysfs /r/.rt/sys; cp /bb/busybox /r/gbos/busybox
+cp /s/stick_fat.sh /r/.rt/; mknod /r/.rt/null c 1 3; mknod /r/.rt/blk b $(stat -c '%t %T' "$D" | awk '{ printf "%d %d", "0x"$1, "0x"$2 }')
+[ ! -e /r/bin ] && [ ! -e /r/dev ] || fail "chroot fixture"
+( exec 5>>/r/gbos/gbos/logs/boot-1/logcat.txt; echo x >&5; sleep 60 ) & W=$!; sleep 0.3    # a process writing: the flag must stay
+! chroot /r /gbos/busybox sh -c 'GBOS_FAT_BB=/gbos/busybox GBOS_FAT_NULL=/.rt/null GBOS_FAT_RETRIES=2; . /.rt/stick_fat.sh
+  gbos_fat_finish /dev/x /gbos /gbos/gbos/logs/boot-1/fat-shutdown.txt /.rt/proc /.rt/sys /.rt/blk /.rt 1 4>/.rt/kmsg.out' \
+  && [ "$(st "$D")" = 1 ] || fail "cleared the flag with a process writing"
+grep -q '^  open for writing: pid [0-9]* ([a-z]*) fd 5 -> /gbos/gbos/logs/boot-1/logcat.txt$' /r/gbos/gbos/logs/boot-1/fat-shutdown.txt || fail "writer not reported"
+kill $W; wait $W 2>/dev/null || :; W=; rm /r/gbos/gbos/logs/boot-1/fat-shutdown.txt; sync
+chroot /r /gbos/busybox sh -c 'GBOS_FAT_BB=/gbos/busybox GBOS_FAT_NULL=/.rt/null; . /.rt/stick_fat.sh
+  gbos_fat_finish /dev/x /gbos /gbos/gbos/logs/boot-1/fat-shutdown.txt /.rt/proc /.rt/sys /.rt/blk /.rt 1 4>/.rt/kmsg.out' || { cp /r/.rt/kmsg.out /tmp/; fail "finish failed"; }
+cp /r/.rt/kmsg.out /tmp/kmsg.out
+grep -q "^<5>gbos-fat: /gbos is clean but read-write (in use: ${LM##*/} /gbos/gbos/metadata.img): synced, dirty flag cleared$" /tmp/kmsg.out || fail "kmsg line"
+grep ' /r/gbos ' /proc/self/mountinfo | grep -q ' - vfat [^ ]* rw,' || fail "expected still read-write"
+[ "$(st "$D")" = 0 ] || fail "flag not cleared"
+dd if=/dev/urandom of=/meta/c bs=1k count=300 2>/dev/null; echo b >> /meta/a; sync        # /metadata keeps writing until reboot()
+cp img snap.img                                                                        # "reboot()": no unmount
+[ "$(st snap.img)" = 0 ] || fail "flag set again on disk after more loop writes and sync"
+$L /u/installer/bin/fsck.fat -n snap.img > /tmp/o 2>&1 || { cat /tmp/o; fail "fsck of the volume as left at reboot"; }
+echo KERNEL-LOOP-OK
+EOF
+  for k in k k2 k4; do
     docker run --rm --privileged -v "$U":/u:ro -v "$BB":/bb/busybox:ro -v "$TMP/$k.sh":/k.sh:ro -v "$U/stick_fat.sh":/s/stick_fat.sh:ro alpine:3.24 sh /k.sh > "$TMP/$k.out" 2>&1 \
-      && grep -q '^KERNEL\(-E2E\)\?-OK$' "$TMP/$k.out" || { cat "$TMP/$k.out"; fail "kernel test $k"; }
+      && grep -q '^KERNEL\(-E2E\|-LOOP\)\?-OK$' "$TMP/$k.out" || { cat "$TMP/$k.out"; fail "kernel test $k"; }
   done
   ok "kernel: remount ro from a bare root, EBUSY with a writer or a rw loop, dirty-at-mount stays dirty, fsck's own output is a lost cluster"
   ok "kernel end to end: boot check + watcher, switch_root, SIGTERM, rw loop detached, read-only, flag cleared, fsck clean"
+  ok "kernel in-use loop (dual-boot /metadata): flag cleared with the volume read-write, the loop keeps writing, on disk at reboot: clean, fsck clean"
   # Boot-4 of the persistent stick (2026-11-22) on the real driver: the previous boot's kmsg.log claims more bytes than its cluster
   # chain holds. Opening it past the chain is a FAT error, errors=remount-ro makes the volume read-only, and fat-check.txt and
   # fat-shutdown.txt can no longer be created. The new boot check must not open it; the old one (negative control) must trip.

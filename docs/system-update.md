@@ -42,8 +42,12 @@ brought a **new Google build** and Android already ran it, Android may have upgr
 with it. Then the laptop stays on the new set and `status.txt` says so. Use the stick's menu 1, or create an empty file
 `gbos/update/rollback-request` on GBOSSYS (from Windows or the stick) to go back anyway.
 
-**Space.** GBOSSYS is 8 GiB and holds one system set (about 4.5 GB) plus logs. A bundle carries only the files that changed, but a
-new Google build includes the 3.7 GB `super.img`, which needs about 3.8 GB free next to the current set. If it does not fit, the
+**Space.** GBOSSYS is 12 GiB (8 GiB on installs before 2026-12-04) and holds one system set (about 4.5 GB) plus logs. A bundle
+carries only the files that changed, but a new Google build includes `super.img` (3.8 GB for 16833189), which needs that much free
+next to the current set, plus 128 MiB. **An 8 GiB GBOSSYS cannot hold two** (a 7320 install had 3.28 GB free for a 3.79 GB image,
+2026-12-04): update it with the stick's menu 1, which writes `super.img` in place, or from Windows: replace `gbos\super.img` with the
+new build's (in place, checked against the set's manifest) and copy the set's full bundle into `gbos\update.inbox`. The laptop then
+takes the installed `super.img`, since it is already the Google build the set names. If it does not fit, the
 app (tick "delete old boot logs") or `stage --prune-logs` deletes the oldest `logs/boot-N` folders, never the newest three. Or copy
 the logs off and delete them yourself, or update with the stick's menu 1. Nothing deletes logs unless you ask.
 
@@ -93,16 +97,30 @@ tools/verify_system_update.sh build/system-updates/gbos86-update-...   # the dev
 
 ## Releasing from main (maintainer): `tools/release.sh`
 
-One command wraps everything below with the checks first; nothing is uploaded until all pass:
+Only for the main repository (`REPO` in `tools/release.conf`): a clone whose `origin` is a fork or the lab repository is refused.
+Nothing is uploaded until every check passes.
 
 ```sh
-tools/release.sh check --tree /path/to/stick/gbos                     # checks only, no key needed
-tools/release.sh publish --key /media/offline-stick/gbos86-key/sysupdate-private.pem --tree /path/to/stick/gbos [--dry-run]
+tools/release.sh setup          # once per computer: where the signing key and the stick folder are (~/.config/gbos86/release.conf)
+tools/release.sh start 2026-11-20   # the starting point (tools/release.conf): commit and push it
+tools/release.sh                # the plan: what a release made today contains, which laptops get a small download
+tools/release.sh check          # every check, nothing signed or uploaded
+tools/release.sh publish        # the checks, then sign and upload (asks first); --dry-run makes the files only
 ```
 
-1. **git:** on `main` (`--branch`), no uncommitted changes in `usb/ lapis/ tools/ updater-app/`, `HEAD` = `origin/main`.
-2. **Google build:** `lapis/BUILD` and `usb/patched/MANIFEST` name the same build (else `tools/port_build.sh --write`); the tree's
-   `super.img` is that build (dump.erofs, when the `gbos-erofs` image exists).
+**The run day and the starting point.** An update is always `main` as it is on the day the script runs; its number is that day's
+date and time (UTC). The starting point only decides who gets the small download: laptops on any update published from it on get a
+**delta** (only the changed files), laptops on an older one or on none get the **full** bundle. The app picks by itself. `start` takes
+a date (the first update published that day or later), an update number, `last` (the newest only) or `all`. The delta grows with
+each update it covers, so move the start forward from time to time (`tools/release.sh start last`; the plan reminds you past 8).
+Example: start 2026-11-18, updates published on 11-18 and 11-22; a laptop that installed the 11-22 update gets Friday's release as a
+delta of what changed since 11-22.
+
+The checks, in order:
+0. **Tools:** git, curl, openssl, python3, a JDK, busybox (`tools/fetch_busybox.sh`), and `gh` logged in for an upload.
+1. **git:** on `main` (`BRANCH`), no uncommitted changes in `usb/ lapis/ tools/ updater-app/`, `HEAD` = `origin/main`.
+2. **Google build:** `lapis/BUILD` and `usb/patched/MANIFEST` name the same build (else `tools/port_build.sh --write`); the stick
+   folder's `super.img` is that build (dump.erofs, when the `gbos-erofs` image exists).
 3. **Key:** `usb/sysupdate.pub` is a real key, and the private key's public half.
 4. **Tests:** `sh -n`, `test_system_update.sh`, `test_updater_core.sh`.
 5. **Googlebook OS check** (what the app's Googlebook OS card needs before it offers "Download Rn and install"): reads the published
@@ -110,7 +128,8 @@ tools/release.sh publish --key /media/offline-stick/gbos86-key/sysupdate-private
    `lapis/parts` (which must be that build), so the feed gets its Google lines; otherwise it stops (`--allow-stick-only` publishes
    without them, laptops then use the stick). An older Google build than published is refused. `--check-google` also runs
    `tools/check_new_build.sh`.
-6. Runs `publish_system_update.sh` (it asks before uploading), then downloads the live feed and checks it is the one just signed.
+6. Runs `publish_system_update.sh --since <start>` (it asks before uploading), then downloads the live feed and checks it is the one
+   just signed.
 
 ## Publishing an update on GitHub (maintainer)
 
@@ -133,6 +152,14 @@ in `build/releases/<seq>/`). It needs `gh`, the GitHub CLI, logged in once with 
   the app always reads `https://github.com/OWNER/NAME/releases/download/sysupdate-feed/gbos86-update.feed`. The feed moves only after
   the new release is complete. Don't delete `sysupdate-feed`.
 
+**Names: GBOS Update #N.** Updates on the main repository (`REPO` in `tools/release.conf`) are named **GBOS Update #1, #2, ...**
+(decided 2026-12-05). The publish script reads the number of the published feed and adds one (no feed yet: #1); `--number N` sets
+it, `--no-number` leaves it out (the lab repository and forks keep their seq). The name is the release title and the feed's **first
+`note` line**, `note GBOS Update #N`, not a line of its own: the feed format is strict, and apps already on laptops (Updater 2.0)
+reject an unknown line but show a note as text. Newer apps take that note as the update's name ("GBOS Update #3 is available",
+notifications, the laptop card) and leave it out of the notes list. The tag stays `sysupdate-<seq>`, and `seq` still orders updates,
+names the bundles and is what the laptop records as installed; the app remembers which number each seq it saw had.
+
 **A new Google build** (after porting it as in [porting.md](../porting.md)): publish the same way. Laptops on the older Google build need
 the new `super.img`. They get it with the stick (menu 1), or, with the app's experimental setting, by rebuilding it from Google's own
 download. For that the feed names Google's `recovery.zip` (`URL` in the commit's `lapis/BUILD`) and the size and sha256 of each partition
@@ -148,7 +175,7 @@ asks for the stick.
 `updater-app/build.sh --test-key` signs with a throwaway key; a release build signs with `~/.config/gbos86/updater-app.p12`
 (made on the first build; back it up, and Android only updates the app with the same key). The result is `usb/gbos86-updater.apk`;
 on the stick it is in `install.sh`'s FILES, and `hook.sh` installs it with `pm` at boot when it changed. The APK is not committed.
-The app's default update source is this checkout's GitHub `origin` (or `REPO=OWNER/NAME updater-app/build.sh`); Settings can change it.
+The app's default update source is the project's main repository (`REPO` in `tools/release.conf`, where `tools/release.sh` publishes from `main`), whatever this clone's remotes are; a lab or fork build passes `REPO=OWNER/NAME updater-app/build.sh`. Settings can change it. Each APK carries a build stamp (repo, the git tree of `updater-app/`, `-dirty` for uncommitted changes, commit): `python3 -I tools/apk_stamp.py APK` prints it, and `tools/release.sh` refuses a tree whose APK points at another repository or was built from other `updater-app/` sources.
 
 ## The app
 
@@ -162,12 +189,37 @@ The app's default update source is this checkout's GitHub `origin` (or `REPO=OWN
   `update.inbox`. If the laptop lacks a file the delta does not carry (the root service says `NEEDS-FILES`), the app takes the full
   bundle by itself. The download runs as a foreground service with a notification, so it continues with the window closed; Stop
   stops it, and the next try resumes. When the update is staged, **Restart now** restarts the laptop.
-* **Googlebook OS card.** Shows the running Google build by name (`ro.build.id`, e.g. `CL3B.260622.276.R4` → **Googlebook OS
-  R4**). **Check for updates** reads the same feed: when the newest gbOS86 update brings a newer Google build (`google_build`, named by
-  `google_version`), the card says so and offers **Download R5 and install**. That is the same install as the update card's (a new
+* **Googlebook OS card.** Shows the running Google build by its number (**Googlebook OS build 16833189**), with the version
+  (`ro.build.id`, e.g. `CL3B.260622.286.R2`) underneath. Not by the version's `.R` suffix: Google restarts it on each new branch
+  (`.276.R5` was followed by `.286.R2`), so a newer build would look older. **Check for updates** reads the same feed: when the newest
+  gbOS86 update brings a newer Google build (`google_build`, version `google_version`), the card says so and offers **Download build
+  N and install**. That is the same install as the update card's (a new
   Google build only comes inside a signed gbOS86 update, with patches for it): first the **Large download** dialog (sizes from GitHub
   and Google, free space, time, metered-network warning; Continue/Cancel), then the usual confirmation. A newer build that cannot be
   downloaded (no Google lines, the setting is off, not enough space) is shown with the reason.
+* **In Settings.** Settings > System > Software update > **gbOS86 updates** opens the app: Google's Settings keeps an "additional
+  system update" entry for device makers, which a static overlay (`usb/display/gbos-updater-settings.apk`,
+  `tools/build_settings_updater_overlay.sh`) turns on and points at the app; `hook.sh` (`gbos_settings_updater_entry`) puts it in
+  `/vendor/overlay` when the updater is installed (`SETTINGS_UPDATER=0` in gbos.cfg: not). With that entry present, the app's
+  Settings > App access > **Hide from the app list** disables its launcher alias (`.LauncherEntry`); the root service sets
+  `show_hidden_icon_apps_enabled` to 0 so Android shows no "App info" placeholder instead (1 again when shown). Without the entry the
+  box is disabled, and at each start a hidden icon comes back if the entry has gone.
+* **Boot options.** Settings > Experimental > **Boot options** shows the `gbos.cfg` options tagged with `#@` lines in `usb/gbos.cfg`
+  (label, help, switch / list / text, allowed values, `#@device` for one laptop model; grammar in
+  `docs/superpowers/specs/2026-12-02-gbos-cfg-editor-design.md`). The tagged file ships as `gbos/gbos.cfg.default` (in every set, and
+  copied to the stick by `deploy_stick.sh` / `make_gbos86_image.sh`; menu 1 copies it on), because the laptop's own `gbos.cfg` is never
+  updated and lacks options added later. Request `cfg-read` answers with the tags and `gbos.cfg`'s current values. Request
+  `cfg-write` takes the changes as `KEY=value` lines in the app's own `files/cfg-changes.txt` (owner checked, at most 40 lines and
+  4096 bytes); `sysupdate.sh cfg-write` checks every line against the tags and a fixed character set (no shell specials) before it
+  writes anything, copies `gbos.cfg` to `gbos.cfg.bak`, replaces only the changed keys' last active lines (a key `gbos.cfg` does not
+  set is appended under one comment line), and renames `gbos.cfg.part` over it. The app then offers **Restart now**. The stick's menu 1
+  still replaces the laptop's `gbos.cfg` with the stick's (`install.sh` `write_installed_cfg`), but when the two differ it first keeps
+  the laptop's as `gbos.cfg.before-update` (not again on a second Update with the same stick, so the copy holds the user's values).
+  `cfg-read` then also answers `saved KEY=value` for each tagged option that copy sets to an allowed value (`saved_bad KEY` for one the
+  tags no longer allow), and the app shows **Restore your boot options?** with the values that differ from the current ones. Request
+  `cfg-restore` (no input from the app) sets them through `cfg-write`; `cfg-restore-dismiss` changes nothing. Both then rename the copy
+  to `gbos.cfg.before-update.done`, so the offer goes away. Tests:
+  `tools/test_cfg_editor.sh` (including the app's parser giving the same verdict as the root side on every value).
 * **One restart.** After **Restart now** the update is installed during the start and confirmed about a minute after Android has
   started (`boot-ok`, below); meanwhile the app says **Finishing the update ...** and looks again every 15 s.
 * **The modification check.** The app asks the root service for `sysupdate.sh audit`: every file of the installed set against
@@ -213,6 +265,49 @@ the next start checks it again like any other file.
   (zip64, a split partition placed out of order, a zero extent, a dropped connection). Once, by hand, the real partitions of build
   16693588 in a 3.2 GB zip64 test zip gave exactly the published `super.img` (sha256 `e94590cf...`, 29 s on the PC).
 
+### Google's delta OTA (about 120 MB instead of 7.7 GB)
+
+Before Google's full image, the app tries Google's own **delta OTA** from the installed build to the update's (`core/GoogleDelta.java`).
+It does so only when the maintainer listed one in `gbos86-google-delta.feed`, a second signed file on the release `sysupdate-feed`
+(separate from the feed because the feed's format is strict: older apps would refuse a new line):
+
+```
+gbos86-google-delta 1
+to 17068098
+delta 16833189 https://ota.googlezip.net/packages/ota-api/package/<sha1>.zip <bytes> <sha256>
+end 3
+rsa3072-sha256 <signature with the update key>
+```
+
+1. The app downloads the package (resumable) and checks its size and sha256.
+2. For each of the six partitions, the payload must make exactly the size and sha256 the signed feed names (else it is not that build).
+3. The root service copies the installed partition out of `super.img` into the app's files (request action `super-part`: only
+   Google's public partitions, at most the partition's size, into a folder the app owns), and the first time also
+   `gbos/installer/ota`. Its sha256 must be the delta's source; a laptop whose `super.img` is not exactly the published one stops here.
+4. AOSP's `ota_extractor` (update_engine's own code, every delta operation Google uses; from the otatools.zip of a pinned AOSP CI build)
+   applies the delta, as the app's own user. It is a glibc program, so `gbos/installer/ota` brings Debian's glibc and the app starts it
+   through `lib64/ld-linux-x86-64.so.2 --library-path lib64` (`tools/fetch_ota_runtime.sh` makes the folder, with NOTICE and MANIFEST).
+5. The result goes straight into its place in the new `super.img` with its sha256 checked on the way; then the whole image is checked
+   like the full-image path's.
+
+Any failure (no list, no delta from this build, no runtime on the laptop, a wrong source, an error) is logged (`gbos86-updater` in
+logcat) and the app takes Google's full image as before. The runtime comes from the installed set, so the first update that brings
+`installer/ota` still takes the full image; the ones after use deltas. Peak space on the data partition: `super.img` plus the largest
+partition twice (about 7.7 GB for 17068098).
+
+**Maintainer:** after publishing an update with a new Google build, list the deltas from the builds laptops may still run:
+
+```
+tools/google_delta_feed.py --key KEY.pem --to lapis/parts-<new> --from lapis/parts-<old> [--from ...] --upload OWNER/NAME
+```
+
+It asks Google's check-in which delta it offers each `--from` build (or takes `--package`), downloads it, and lists it only if every
+partition starts from exactly the `--from` set's bytes and ends at exactly the `--to` set's (the published `super.img`'s). Google offers
+deltas from recent builds only; a laptop on an older build gets the full image.
+
+Tested on the PC (`tools/test_google_delta.sh`): build 16833189's `super.img` + Google's 115 MB delta gave exactly 17068098's `super.img`
+(sha256 `f4970675...`) in 2.5 minutes, through `sysupdate.sh super-part` and the shipped runtime. Not tried on a laptop yet.
+
 ## How it works
 
 ### The bundle
@@ -252,7 +347,7 @@ set <sha256 of the manifest>
 name gbos86-update-000202611201230-<first 12 of set>
 commit <40 hex>
 google_build 16693588
-google_version CL3B.260622.276.R5                (optional: lapis/BUILD's VERSION; the app shows "Googlebook OS R5")
+google_version CL3B.260622.276.R5                (optional: lapis/BUILD's VERSION; the app shows it under "Googlebook OS build N")
 created 2026-11-20T12:30:00Z
 base <set id>                                   one per published set the delta covers
 url https://github.com/OWNER/NAME/releases/download/sysupdate-202611201230/
@@ -371,10 +466,12 @@ update's state, backups and kernel copy, and copies the stick's `system.manifest
   storage, no secret on shared storage, no `cp -r` of whole folders (only listed, hashed files reach GBOSSYS), no updater that updates
   itself from shared storage (a new `sysupdate.sh` arrives only inside a signed set and only takes over after the switch), no code
   fetched from a moving branch, no unverified multi-GB download, no block delta that cannot fit 8 GiB, no `super.img` without its
-  `super.layout`, patches and scripts from the same commit, and no edits to `gbos.cfg`, other apps' settings or logs.
+  `super.layout`, patches and scripts from the same commit, no free-form edits to `gbos.cfg` (only the options tagged in
+  `gbos.cfg.default`, only to values the tags allow, through `cfg-write`; `cfg-restore` takes its values from menu 1's copy, never from
+  the app), and no edits to other apps' settings or logs.
 
 * **Writing GBOSSYS from Android.** Since the FAT lockdown (hook.sh `gbos_postinstall_lockdown`), Android's `/postinstall` is
-  read-only. The three Android-side writers (`stage`, `cancel`, `boot-ok`) write through `/dev/gbos-rw/stick`: stage0's `/gbos`
+  read-only. The five Android-side writers (`stage`, `cancel`, `boot-ok`, `cfg-write`, `cfg-restore`) write through `/dev/gbos-rw/stick`: stage0's `/gbos`
   read-write (nosuid, nodev, noexec) inside `/dev/gbos-rw`, a 0700 root directory, so no app and not system_server can reach it
   (hook.sh `gbos_root_rw`). With an older hook.sh they re-run in a mount namespace of their own with `/postinstall` remounted
   read-write. Before writing they really write a probe directory (busybox `test -w` is always true for root). When the target is still
@@ -395,6 +492,9 @@ update's state, backups and kernel copy, and copies the stick's `system.manifest
 | `gbos/update/state`, `plan`, `engine.sh`, `kernel.prev` | the pending update (never edit them) |
 | `gbos/update/status.txt`, `history.txt` | the last result, and the last 200 |
 | `gbos/update/boot-ok`, `android-started`, `rollback-request` | markers (the last one is yours to create) |
+| `gbos/gbos.cfg.default` | `usb/gbos.cfg` as shipped, with the `#@` tags the app's Boot options read (part of the set; never sourced) |
+| `gbos/gbos.cfg.bak` | `gbos.cfg` before the app's last Boot options save |
+| `gbos/gbos.cfg.before-update` | the laptop's `gbos.cfg` before the stick's menu 1 replaced it; `.done` once restored or dismissed in the app |
 
 ## Limits and open points
 

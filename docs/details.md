@@ -29,8 +29,9 @@ installing, building from scratch and updating. Unless noted, laptop results wer
 | OS updates | Built-in OTA can't work; moving to a new Google build is semi-automated: `tools/port_build.sh`, see [`porting.md`](../porting.md). An installed system can take a signed update bundle without the stick: the gbOS86 Updater app finds published updates on GitHub, notifies, downloads and stages them (or copy one from Windows / a root shell); stage0 checks and switches it in at the next start, and rolls it back if it does not start. The app also warns when the installed system has modifications: [`docs/system-update.md`](system-update.md). Not yet tried on hardware |
 | Fingerprint reader (Latitude 7320 Detachable, Goodix `27c6:6384`) | Works on hardware (2026-11-17): the userspace AIDL HAL registers, one finger enrolled and unlocked the lock screen. Enabled by default for this exact USB ID (`FINGERPRINT=0` disables it); CrosFP is unchanged on other devices. The HAL runs from the stick's VFAT under permissive SELinux, so enforcing-mode USB access is still unverified. See [`HANDOFF.md`](../HANDOFF.md) |
 | Auto-rotation (Latitude 7320 Detachable) | Experimental, DMI-scoped Sensors 2.1 sub-HAL and display-policy trial. Confirmed working by the user on the 2026-11-15 Live boot; logs show accelerometer enumeration and sensor-driven transitions through all four display rotations. The axis mapping has been validated for that test, but the physical full-scale range remains unknown and the HAL's ±2 g range is provisional. `SENSOR_HAL=0` disables both changes. Tablet mode (on-screen keyboard with the cover detached, intel_hid tablet switch) and a rotation policy that survives Google's LaptopController resets are added but hardware-unverified (`usb/tablet_mode.sh`, `TABLET_*` in `gbos.cfg`). See [`sensors/trogdor/`](../sensors/trogdor). |
+| Open thermal HAL (Alpha) | `./build.sh --open-source-alpha` replaces Google's Pixel thermal HAL with an open one (`thermal/`) that reads `/sys/class/thermal`. Off by default here (gbos-x86 has it on); not tested on hardware or in a VM. `THERMAL_HAL=0` in `gbos.cfg` goes back to Google's |
 | Intel IPU6 cameras | Experimental Latitude 7320-only UVC loopback bridge is available in an opt-in test image (`GBOS_IPU6_CAMERA_BRIDGE=1`). The Latitude's V4L2 frame-size enumeration and initial format are limited to its producer mode, 1280×960 YUYV since 2026-11-20 (640×480 before). An Android-native build (`installer/bin/vulkan/ipu6-loopback`, `tools/build_ipu6_loopback_gpu.sh`, needs the Android NDK) does the per-pixel work on the GPU with Vulkan compute; the launcher uses it when `--probe-gpu` succeeds (`CAMERA_GPU=0` in gbos.cfg keeps the CPU build). The bridge keeps the sensor streaming until reboot because IPU6 stream-stop/close timed out in prior tests. A second bridge instance exposes the rear OV8856 on `/dev/video65` as the back camera (`CAMERA_REAR=0` turns it off, `CAMERA_REAR_ROTATION=180` turns its picture); it is not yet hardware-verified. See [`docs/latitude-7320-camera-test.md`](latitude-7320-camera-test.md) for the image and instructions. |
-| Other laptops | Fourteen of thirty-six tried machines work fully, fourteen partly, six have a fix pending, two do not; see [Tested laptops](#tested-laptops). The CPU-emulation kernel should help any pre-2021 Intel CPU |
+| Other laptops | Nineteen of forty-one tried machines work fully, fourteen partly, six have a fix pending, two do not; see [Tested laptops](#tested-laptops). The CPU-emulation kernel should help any pre-2021 Intel CPU |
 
 ## How it works
 
@@ -63,7 +64,16 @@ without changing the source config with `GBOS_DEBUG_LOGS=1 sh tools/make_gbos86_
 2. **Binary patches** for the hottest code (`usb/patched/`, bind-mounted by `hook.sh`, and only
    applied when the original's sha256 matches):
    - `libz.so`: `adler32_z` always takes its scalar path (was ~50% of all emulation).
-   - `libcrypto.so` ×3 (system, vendor, Conscrypt APEX): SHA-NI SHA-256 → scalar SHA-256 (was ~50%).
+   - `libcrypto.so` (system, vendor, every APEX copy): replaced by our own BoringSSL built from Google's source
+     (`tools/boringssl-android/build.sh`, the exact upstream commit Google's build used) for Haswell and newer. It picks its
+     code paths at run time, so no SHA-NI/VAES/GFNI emulation at all (SHA-256 alone was ~50%). FIPS build: Android's
+     `boringssl_self_test64` passes. `tools/boringssl-android/qemu_test.py` runs that self-test and BoringSSL's 1943 tests
+     on a Haswell CPU model. Only used when its exports match Google's copy (`compare_exports.py`); otherwise
+     `port_build.py` falls back to the old SHA-NI redirect patch (`tools/sha_redirect.py`).
+   - `libcrypto_httpengine.so` (tethering APEX, Cronet's own BoringSSL, used by every HTTPS download of Play and apps built on
+     Cronet): the same source built as the `httpengine` flavour (`BORINGSSL_FLAVOR=httpengine tools/boringssl-android/build.sh`),
+     with the 323 exports and the `INTERSECTED_SYMBOLS` version libhttpengine.so links against. Without it a first boot spent
+     ~59 million emulated VAES/VPCLMULQDQ instructions in two minutes (laptop frozen, fan at full speed).
 
    **When they are bound.** `usb/early_patch.sh` (sourced from `gbos.cfg`) wraps `chroot` in stage0 and binds the
    system/vendor `libz` + `libcrypto` just before the first `dmctl` call. Without it, every `dmctl` process
@@ -117,7 +127,7 @@ changing anything.
 
 ## Tested laptops
 
-Reports from people who booted the stick (updated 2026-11-18). A row says what was reported, not what the newest build can do. The same list is on
+Reports from people who booted the stick (updated 2026-11-29). A row says what was reported, not what the newest build can do. The same list is on
 the source of truth is [`website/laptops.py`](../website/laptops.py).
 
 | Laptop | CPU | Result | Works | Does not work / notes |
@@ -136,6 +146,11 @@ the source of truth is [`website/laptops.py`](../website/laptops.py).
 | Acer Aspire A515-46 | Ryzen 3 3350U | **Works** | Desktop, sound | Speaker volume low. AMD is experimental; needed the audio config and `/dev/snd` fixes (kernel #37) |
 | HP Spectre x360 14-ef0xxx | Core i7-1255U | **Works** | Everything except the camera (live, kernel #37) | Camera (IPU6 + Hi-556, no driver). Issue 10 |
 | Dell Inspiron 14 Plus 7440 | Core Ultra 9 185H | **Works** | Graphics, Wi-Fi, Bluetooth, touchpad, sound, Widevine, Play Store, Linux Terminal VM, root adb | Five bugs, each with a fix the reporter confirmed (kernel #37). Issue 17 |
+| HP EliteBook 830 G7 | Core i5-10310U, 32 GB | **Works** | Wi-Fi, Bluetooth, sound and microphone, webcam, suspend, touchpad, touchscreen, install to the NVMe | Fingerprint reader (Synaptics `06cb:00df`), Face Unlock. Issue 70 |
+| Microsoft Surface Pro 5 (1807 LTE) | Core i5-7300U | **Works** | Display, touchscreen, Wi-Fi, Bluetooth, Type Cover, sound, battery, sleep, hardware video decoding | Cameras (IPU3, no driver yet). Needs kernel #66+ (Surface patches, #71); pen and LTE not tested |
+| Lenovo ThinkBook 15 G2 ARE | Ryzen 5 4500U | **Works** | Desktop (AMD, RADV build), Wi-Fi, Bluetooth, sound, touchpad (live) | Needs RADV: with SwiftShader SystemUI stops responding. Sleep, camera not tested. AMD is experimental |
+| Lenovo ThinkPad X380 Yoga | Core i5-8250U | **Works** | Display, touchscreen and pen, Wi-Fi, Bluetooth, sound, keyboard, touchpad (two-finger scrolling) and TrackPoint, camera, sleep, tablet mode (on-screen keyboard, touchpad off) (live) | Two-finger scrolling needs the Elantech driver (#101, kernel #70+), touchpad off in tablet mode needs #100. Auto-rotate (sensors not passed to Android), fingerprint (Validity `138a:009d`). LTE not tested |
+| Microsoft Surface Laptop 3 (Intel) | Core i5-1035G7 | **Works** | Display, touchscreen, Wi-Fi, Bluetooth, sound, keyboard, touchpad, battery, camera (live) | Touchscreen needs the Ice Lake `mei_me` id (#89, kernel #68+). Sleep, pen not tested |
 | Dell Latitude 3380 | Core i5-7200U, 8 GB | Partly | Wi-Fi, sound, touchpad, keyboard, brightness, display, webcam (installed) | Bluetooth (Qualcomm 0cf3:e007: firmware loads, `hci0` up, cause unknown; needs `logcat.txt`). Kernel #42 |
 | HP OmniBook 7 | Core Ultra 5 225U, 16 GB | Partly | Touchpad, keyboard, brightness, display | Wi-Fi (Intel BE201). Sound, webcam, Bluetooth not tested |
 | HP Pavilion Power 15 | Core i7-7700HQ + GTX 1050, 16 GB | Partly | Wi-Fi, Bluetooth, touchpad, brightness, display, webcam | Speakers (fixed in the next update: audio config picked the NVIDIA HDMI card); dock/DisplayLink and the NVIDIA GPU have no driver |
@@ -187,7 +202,7 @@ The kernel (#31) builds drivers for most Intel-era laptops as **modules**, and b
 | Hotkeys, fans, rfkill | Dell, HP, ThinkPad, IdeaPad, Asus, Acer, Samsung, MSI, Sony, Fujitsu, LG, Intel HID/VBTN |
 | Other | SD card readers (Realtek, SDHCI), USB webcams (UVC), Ethernet (r8169, e1000e, igc, USB r8152 and friends) |
 
-**Honest limits.** Thirty-six machines have been booted (below); anything not on that list is built and wired but untested on
+**Honest limits.** Forty-one machines have been booted (below); anything not on that list is built and wired but untested on
 hardware. Sound on SOF machines needs the codec's mixer controls to match the generated config (best effort);
 suspend/resume, fingerprint readers, IPU6 cameras and NVIDIA/AMD discrete GPUs are not covered. Build the payload with
 `tools/fetch_firmware.sh` (firmware, not committed) and `kernel/isa_emu_patch/build_generic*.sh` (modules, not committed).
@@ -232,11 +247,21 @@ shipped), `hook.sh` switches to **software rendering**, logged as `hook: softwar
 
 **RADV (real GPU rendering, experimental).** `tools/radv-android/build.sh` cross-builds Mesa main (b888682c)'s AMD Vulkan driver (RADV, no LLVM) for Android with the
 NDK r30 in Docker (about 10 minutes after the downloads) and writes `build/radv/vulkan.radv.so` (18 MB; an Android Vulkan HAL: exports `HMI`, needs only
-`libcutils/liblog/libnativewindow/libsync/libz` + bionic). Copy it to `usb/patched/`; with `GPU_VULKAN=auto` (default) `hook.sh` then binds it over
+`libcutils/liblog/libnativewindow/libsync/libz` + bionic). Copy it to `usb/patched/` (or to `gbos/patched/` on a stick). Once it is released
+(`tools/package_radv.sh` packs it, `RADV_SHA` in `build.sh` names it), `build.sh` fetches it like SwiftShader; `GBOS_RADV=0 ./build.sh` skips that.
+With `GPU_VULKAN=auto` (default) `hook.sh` then binds it over
 `vulkan.intel.so` instead of SwiftShader when `amdgpu` is bound (`GPU_VULKAN=swiftshader` goes back). It reaches the desktop on an
 MSI Modern 15 B7M (Ryzen 5 7530U, Barcelo, RADV RENOIR), and video previews in Play Store and Photos play. Known problems on that machine: Photos cannot open
 HEVC clips (the software HEVC decoder fails), the pointer renders as a red square, and the built-in touchpad is absent; AMD pinctrl/GPIO is now enabled in the generic kernel profile, but that touchpad change still needs hardware verification. See `HANDOFF.md`.
 `tools/test_gpu_select.sh` tests only the driver-selection logic.
+
+**hasvk (Intel Haswell / Broadwell GPUs, experimental, never run on such a GPU).** Google's Intel driver (ANV) needs Gen 9 (Skylake) or newer,
+so Gen 7.5/8 GPUs fell back to SwiftShader (the CPU draws). `VK=intel_hasvk tools/radv-android/build.sh` builds Mesa's Vulkan driver for those
+(same Mesa commit and NDK; it first builds Mesa's OpenCL shader compilers for the host, with Debian's LLVM 19) into `build/hasvk/vulkan.hasvk.so`.
+Copy it to `usb/patched/`; with `GPU_VULKAN=auto` `hook.sh` binds it over `vulkan.intel.so` when `i915` drives a pre-Gen 9 GPU, and the CPU stays on
+Google's power default since the GPU draws. The rest of software-GPU mode (no blur, GL composition, `ro.hwui.use_vulkan=false`) stays as for RADV.
+`GPU_VULKAN=swiftshader` goes back. `tools/swiftshader-android/qemu/run.py build/hasvk/vulkan.hasvk.so --load-only` checks that it loads in
+Google's userspace (QEMU has no Intel GPU, so it finds no device there).
 
 `GPU_SOFTWARE` in `gbos.cfg`: `auto` (default; never changes anything while an Intel GPU is present), `1` (force, for testing on Intel), `0` (never).
 Expect a working desktop; use a lower `RESOLUTION` if it crawls. The AMD CPU side (Ryzen) has been tested on one MSI Modern 15 B7M (Ryzen 5 7530U).
@@ -269,6 +294,7 @@ driver inside Google's userspace under QEMU.
 | `usb/a11y/` | stage0 screen reader: `start.sh`/`stop.sh` + `espeakup`, `espeak-ng` (English), `amixer` (`tools/fetch_a11y_tools.sh`) |
 | `usb/firmware/` | Intel Wi-Fi + Bluetooth firmware, `regulatory.db` |
 | `usb/soft_gk`, `gatekeeper/` | software Gatekeeper binary and source |
+| `thermal/`, `usb/gbos_thermal_hal` | open thermal HAL source (C++, Android NDK, no AOSP tree) and its build (`thermal/fetch_ndk.sh`, `thermal/build.sh`, host test `thermal/test.sh`); the binary is a build product, not in git |
 | `usb/make_super.py`, `make_bootdisk.py`, `make_initramfs.py` | build `super.img`, the fake ChromeOS boot disk, the stage0 initramfs |
 | `kernel/configure_whl.py` | kernel config for this laptop (from Google's recovery kernel config) |
 | `kernel/fetch_kernel_sources.sh` | fetches the kernel tree, the AOSP clang and KernelSU into the `gbos-ksrc` volume |
@@ -279,7 +305,7 @@ driver inside Google's userspace under QEMU.
 | `kernel/ashmem_shim/` | C memfd ashmem shim |
 | `kernel/isa_emu_test/` | QEMU tests: the emulator (16 instructions), `run_isa_qemu.py` and `run_ksu_qemu.py` (KernelSU in the kernel), hwdetect, `run_installer_emmc.py` (installer on an emulated eMMC) and `run_installer_sata.py` (on emulated SATA disks) |
 | `isa-emu/` | emulator core + host known-answer tests |
-| `tools/` | image extraction (`lp_extract.py`), ISA scanner (`isa_scan.py`), binary patchers, and the new-build porting tools (`port_build.sh`, `check_new_build.sh`, see [`porting.md`](../porting.md)) |
+| `tools/` | image extraction (`lp_extract.py`), ISA scanner (`isa_scan.py`), binary patchers, and the new-build porting tools (`port_build.sh`, `check_new_build.sh`, `ota_check.py`/`ota_apply.py` for Google delta updates, see [`porting.md`](../porting.md); `qemu_boot_test.py` boots the whole system in QEMU/KVM) |
 | `lapis/BUILD` | the Google build this repo is ported to (id, version, download URL) |
 | `lapis/` | download script, ISA scan results, QEMU userspace harness |
 
@@ -298,7 +324,7 @@ Booting shows the **gbOS86 boot menu** with a 10-second timeout:
 #### 2. Looper Persistent Image (`gbOS86-looper-YYYYMMDD.img`)
 Creates a full portable install directly inside the flash drive image, matching the internal disk layout:
 - **p1 (`GBOS_EFI`)**: 512 MiB FAT32 ESP.
-- **p2 (`GBOSSYS`)**: 8 GiB FAT32 (`super.img`, firmware, modules, `MODE=boot`).
+- **p2 (`GBOSSYS`)**: 12 GiB FAT32 (`super.img`, firmware, modules, `MODE=boot`).
 - **p3 (`GBOS_META`)**: 64 MiB ext4 (`/metadata`).
 - **p4 (`GBOS_DATA`)**: User-configured capacity (e.g. 64 GiB) ext4 (`/data`).
 
@@ -329,16 +355,17 @@ When installing onto a drive with existing operating systems (Windows or Linux),
   >
   > The installer preserves all existing OS partitions and the shared EFI system partition. It creates `GBOSSYS` (8 GB FAT32) and `GBOS_DATA` (ext4) within the unallocated space.
   > - **Linux / GRUB:** Automatically adds `Googlebook OS (gbOS86)` to your GRUB menu (via `custom.cfg`) without menu duplicates.
-  > - **Windows Boot Manager:** The installer copies `Add-gbOS-to-Windows-BootMenu.bat` into the EFI partition (`\EFI\gbos86\`); simply right-click and run it as Administrator in Windows to add gbOS86 to the Windows boot menu.
+  > - **Startup menu (rEFInd):** Windows Boot Manager (the blue menu) cannot start the gbOS86 kernel (0xc000007b). The installer copies `Setup-Boot-Menu.bat`, `Restart-to-gbOS86.bat` and a `refind` folder into the EFI partition (`\EFI\gbos86\`; they are also in `gbos/` on the stick). Run `Setup-Boot-Menu.bat` as Administrator in Windows from a folder that also holds `refind`: it installs rEFInd 0.14.2 (`tools/fetch_refind.sh`, sha256-pinned) to `\EFI\refind\`, puts it first in the UEFI startup order, keeps a "Googlebook OS (gbOS86)" F12 entry, and removes gbOS86 items from the blue menu. The menu (Windows default, 5 s) is `\EFI\refind\refind.conf`; your edits survive re-running the script. `Restart-to-gbOS86.bat` restarts straight into gbOS86 once.
 
 - **2) Full clean install (Erases entire disk):**
-  Lays out the entire disk cleanly: `GBOS_EFI` 512M (ESP), `GBOSSYS` 8G FAT32 (system), `GBOS_META` 64M ext4, and `GBOS_DATA` (remaining space for user apps/data). To prevent accidental data loss, it requires confirming by typing the drive's serial number.
+  Lays out the entire disk cleanly: `GBOS_EFI` 512M (ESP), `GBOSSYS` 12G FAT32 (system), `GBOS_META` 64M ext4, and `GBOS_DATA` (remaining space for user apps/data). To prevent accidental data loss, it requires confirming by typing the drive's serial number.
 
 - **3) Start Live Desktop:**
   Configures a one-time live session in RAM without writing to the disk.
 
 - **If gbOS is already installed:**
   The installer offers **1) Update** (keeps your apps and data, updates system files and kernel), **2) Reinstall** (clean wipe), or **3) Only save logs**.
+  On an install with an 8 GiB system partition (before December 2026), Update offers to grow it to 12 GiB (type `GROW`; the data partition gives the room, apps and data stay), so the Updater app can install new Google builds.
 
 During installation, live progress bars indicate system image and driver/firmware copying, followed by fast sha256 verification.
 
@@ -387,12 +414,19 @@ logical size that the display scales to the 1920x1080 panel: bigger = smaller UI
 `DENSITY=` can still override the density but is unset by default. If you changed Settings → Display →
 Display size, reset it to Default.
 
+### Boot options in the Updater app
+On an installed system the gbOS86 Updater app's **Settings > Experimental > Boot options** changes the `gbos.cfg` options meant for
+users (compressed memory, display scaling, device name, touchpad, Latitude 7320 tablet mode, ...) with plain switches and lists; they
+apply at the next start. Only options with `#@` tag lines in `usb/gbos.cfg` appear there, and the root service writes only the values
+those tags allow ([`docs/system-update.md`](docs/system-update.md), "The app"). Editing `gbos.cfg` by hand still works. The stick's
+menu 1 replaces the laptop's `gbos.cfg` but keeps the old one as `gbos.cfg.before-update`; the app then offers to restore its values.
+
 ## Building from scratch
 
 Needs macOS or Linux with docker, python3, qemu (for tests) and ~30 GB free. The build images used:
 `gbos-kbuild` (`kernel/docker/Dockerfile`) and `gbos-erofs` (`tools/erofs-docker/Dockerfile`).
 
-1. **Google's OS image:** `lapis/dl.sh` downloads `lapis-user/16693588/recovery.zip` from
+1. **Google's OS image:** `lapis/dl.sh` downloads `lapis-user/16833189/recovery.zip` from
    `dl.google.com`. Extract the recovery disk image from it, then pull the logical partitions (system,
    vendor, product, system_ext, system_dlkm, vendor_dlkm; slot `_a`) out of `super` with
    `tools/lp_extract.py DISK.raw lapis/parts NAME...` (run it with just `DISK.raw` to list the names).

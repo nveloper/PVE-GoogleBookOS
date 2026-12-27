@@ -199,8 +199,12 @@ build() {
   rm -rf "$W/dl"
 
   say "3/5 Google's OS image (7.7 GB from dl.google.com)"
-  fetch "$URL" lapis/recovery.zip "$(cut -d' ' -f1 lapis/recovery.zip.sha256)"
+  # A build ported from Google's delta OTA has no checksum of the zip ("none"); the partitions are always checked (lapis/parts.sha256).
+  p=$(cut -d' ' -f1 lapis/recovery.zip.sha256)
+  if [[ $p =~ ^[0-9a-f]{64}$ ]]; then fetch "$URL" lapis/recovery.zip "$p"
+  else curl -fL --retry 5 --retry-delay 3 -C - -o lapis/recovery.zip "$URL" || die "download failed: $URL (run again)"; fi
   python3 tools/fetch_google_parts.py lapis/recovery.zip lapis/parts system_a vendor_a product_a system_ext_a system_dlkm_a vendor_dlkm_a
+  sh tools/pin_parts.sh lapis/parts --check || die "Google's image does not hold the expected partitions (lapis/parts.sha256)"
   rm lapis/recovery.zip
 
   say "4/5 Building the image"

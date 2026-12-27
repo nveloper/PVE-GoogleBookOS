@@ -20,8 +20,12 @@
 #   audit [G] [--deep]                     does the installed system match its system.manifest? (the app's modification check)
 #   cleanup [G]                            Android, root (the app's request): delete the folder the installed update was staged from
 #   info [G]                               machine-readable set/key/space facts for the app
+#   report G OUTDIR [--desc FILE] [--boots N]   root: the app's bug report (logs, specs, redacted) as OUTDIR/gbos86-report-*.tar.gz
 #   setinfo DIR                            id/seq/google_build/commit of the set in a gbos folder (install.sh)
 #   menu1-check STICKG NVMEG / menu1-finish STICKG NVMEG    the stick's menu 1 (install.sh)
+#   cfg-read [--gbos G]                    the app's boot options: the #@ tags of gbos.cfg.default and gbos.cfg's current values
+#   cfg-write CHANGES [--gbos G]           root (the app's request): set tagged gbos.cfg options (KEY=value lines, checked against the tags)
+#   cfg-restore [--dismiss] [--gbos G]     root (the app's request): set the options menu 1 kept in gbos.cfg.before-update back (or not)
 #
 # Never sourced: it runs as its own process, so it may exit, and nothing leaks into stage0.
 
@@ -31,6 +35,10 @@ SU_RW_DIR=${SU_RW_DIR:-/dev/gbos-rw}   # stage0's root-only writable view of it 
 SU_SMALL=1048576                 # files up to this size are backed up by copying, so they never go missing during the switch
 SU_MARGIN_KB=65536               # free space kept on GBOSSYS for logs when staging
 SU_KEEP_LOG_BOOTS=3              # --prune-logs never deletes the newest boots' logs
+SU_CHUNK_MB=32                   # stage writes big files in chunks of this size, each flushed before the next (see su_copy_checked)
+SU_CHECKED=staged.checked        # stage's record of the big files it hashed after copying them (see su_skip_checked)
+SU_CHECKED_MIN=$SU_SMALL         # ... files over this size
+if [ -n "$SU_TEST" ]; then SU_CHUNK_MB=${SYSUPDATE_TEST_CHUNK_MB:-$SU_CHUNK_MB}; SU_CHECKED_MIN=${SYSUPDATE_TEST_CHECKED_MIN:-$SU_CHECKED_MIN}; fi
 SU_TEST=${SYSUPDATE_TEST:-}      # tests only (stage0 runs this with env -i, so it is never set there)
 SU_KMSG=${SYSUPDATE_KMSG:-/dev/kmsg}
 SU_TTY=${SYSUPDATE_TTY:-/dev/tty1}
@@ -68,7 +76,15 @@ su_free_kb() { # DIR
   df -k "$1" 2>/dev/null | awk 'NR==2{print $4}'
 }
 su_kb() { echo $(( ($1 + 1023) / 1024 )); }
+su_efi_free_kb() { # the mounted EFI partition ($EFIMNT); tests set SYSUPDATE_TEST_EFI_SIZE_KB, the size of a pretend partition
+  if [ -n "$SU_TEST" ] && [ -n "${SYSUPDATE_TEST_EFI_SIZE_KB:-}" ]; then
+    _x=$(du -sk "$EFIMNT" 2>/dev/null | cut -f1); echo $(( SYSUPDATE_TEST_EFI_SIZE_KB - ${_x:-0} )); return
+  fi
+  _x=$(su_free_kb "$EFIMNT"); echo "${_x:-0}"
+}
 su_dropcache() { sync; [ -n "$SU_TEST" ] || echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; return 0; }
+su_dropclean() { [ -n "$SU_TEST" ] || echo 1 > /proc/sys/vm/drop_caches 2>/dev/null; return 0; }   # clean page cache only (no sync)
+su_tailsha() { tail -c 1048576 "$1" 2>/dev/null | sha256sum | cut -c1-64; }   # the last MB: cheap, and what a cut-short copy loses first
 su_crashpoint() { # tests: simulate a power cut after N journal steps
   [ -n "$SU_TEST" ] && [ -n "${SYSUPDATE_TEST_CRASH_AFTER:-}" ] || return 0
   SU_STEPS=$(( ${SU_STEPS:-0} + 1 ))
@@ -78,8 +94,8 @@ su_crashpoint() { # tests: simulate a power cut after N journal steps
 
 # ---------------------------------------------------------------------------------------------------------------- signature
 # gbos/sysupdate.pub: "gbos86-sysupdate-key 1" then "rsa3072 <modulus, 768 hex digits>" (e = 65537). The repo ships one with no key.
-su_pub_modulus() {
-  [ -f "$1" ] && [ "$(head -n 1 "$1")" = "gbos86-sysupdate-key 1" ] || return 1
+su_pub_modulus() { # FILE [HEADER]: the key's modulus (upper-case hex); HEADER gbos86-sysupdate-key (default) or gbos86-report-key
+  [ -f "$1" ] && [ "$(head -n 1 "$1")" = "${2:-gbos86-sysupdate-key} 1" ] || return 1
   _n=$(sed -n '2s/^rsa3072 \([0-9A-Fa-f]\{768\}\)$/\1/p' "$1" | tr a-f A-F)
   case "$_n" in [89A-F]*) echo "$_n";; *) return 1;; esac
 }
@@ -181,13 +197,13 @@ su_walk() {
   [ -d "$_b" ] || { SU_ERR="not a folder: $_b"; return 1; }
   _x=$(cd "$_b" && find . ! -type f ! -type d | head -n 3)
   [ -z "$_x" ] || { SU_ERR="the bundle has a link or special file: $_x"; return 1; }
-  _x=$( (cd "$_b" && find . -type d; echo ===; find . -type f) | awk -v O="$_o" '
+  _x=$( (cd "$_b" && find . -type d; echo ===; find . -type f) | awk -v O="$_o" -v SC="$SU_CHECKED" '
     BEGIN { while ((getline l < (O "/d")) > 0) okd["./files/" l] = 1; okd["."] = 1; okd["./files"] = 1; okd["./files/EFI"] = 1
             while ((getline l < (O "/f")) > 0) { split(l, a, " "); okf["./files/" a[3]] = a[3] } }
     $0 == "===" { files = 1; next }
     $0 !~ /^[A-Za-z0-9._+,@=~\/-]+$/ { print "name not allowed: " $0; exit }
     !files { if (!($0 in okd)) { print "folder not in the manifest: " $0; exit }; next }
-    $0 == "./manifest" || $0 == "./manifest.sig" { next }
+    $0 == "./manifest" || $0 == "./manifest.sig" || $0 == "./" SC { next }
     $0 == "./files/EFI/BOOTX64.EFI" { print "1" > (O "/kdelivered"); next }
     ($0 in okf) { print okf[$0] > (O "/delivered"); next }
     { print "file not in the manifest: " $0; exit }')
@@ -253,8 +269,27 @@ su_verify_bundle() {
   su_walk "$_vb" "$_vo/p" || return 1
   awk 'NR == FNR { d[$1] = 1; next } ($3 in d) { print $1 "  files/" $3 }' "$_vo/p/delivered" "$_vo/p/f" > "$_vo/chk.delivered"
   [ -f "$_vo/p/kdelivered" ] && echo "$(cut -d' ' -f1 "$_vo/p/k")  files/EFI/BOOTX64.EFI" >> "$_vo/chk.delivered"
+  [ "${SU_TRUST_STAGED:-0}" = 1 ] && su_skip_checked "$_vb" "$_vo/chk.delivered"
   su_hash_check "$_vb" "$_vo/chk.delivered" || return 1
   SU_ID=$(su_sha "$_vo/manifest")
+  return 0
+}
+# su_skip_checked BUNDLE LIST (stage0 only): drop from LIST ("sha  files/path" lines) the big files that `stage` hashed right after
+# copying them (BUNDLE/staged.checked: "sha size tailsha files/path") and that still have that size and last MB. Hashing R5's 3.7 GB
+# super.img again took 70 s of the start after staging (boot 19, 2026-11-24). Only after a clean unmount: a power cut can leave a
+# file damaged but the same size, and the full check is what catches it. The signed manifest still decides each file's hash: a line
+# only skips a file whose recorded hash is the manifest's. Whoever can write the record can also write the installed files directly,
+# so it opens nothing new.
+su_skip_checked() {
+  [ -f "$1/$SU_CHECKED" ] || return 0
+  if su_fat_mounted_dirty; then su_log "not using $SU_CHECKED (the volume was not cleanly unmounted): hashing every file"; return 0; fi
+  : > "$2.left"; _sk=0
+  while read -r _h _p; do
+    _sz=$(su_size "$1/$_p")
+    if [ -n "$_sz" ] && grep -qxF "$_h $_sz $(su_tailsha "$1/$_p") $_p" "$1/$SU_CHECKED"; then _sk=$((_sk + 1)); else echo "$_h  $_p" >> "$2.left"; fi
+  done < "$2"
+  mv -f "$2.left" "$2"
+  [ $_sk = 0 ] || su_log "$_sk big file(s) hashed when staged and unchanged since (size, last MB): not hashed again"
   return 0
 }
 cmd_verify() {
@@ -344,6 +379,9 @@ su_efi_mount() {
   if [ -f "$EFIMNT/EFI/gbos86/BOOTX64.EFI" ]; then KREL=EFI/gbos86
   # EFI/BOOT/BOOTX64.EFI is ours only on our own GBOS_EFI partition: on a shared (dual-boot) one it is the other OS's fallback loader
   elif [ -f "$EFIMNT/EFI/BOOT/BOOTX64.EFI" ] && [ $_ours = 1 ]; then KREL=EFI/BOOT
+  # a kernel replaced in place (su_kernel_put) and cut short: no kernel there, the update's state names the folder, kernel.prev restores it
+  elif [ -f "${U:-/nonexistent}/kernel.prev" ] && _k=$(su_st efi) && { [ "$_k" = EFI/gbos86 ] || { [ "$_k" = EFI/BOOT ] && [ $_ours = 1 ]; }; } \
+    && [ -d "$EFIMNT/$_k" ]; then KREL=$_k
   else SU_ERR="no gbOS86 kernel on the EFI partition (EFI/gbos86/BOOTX64.EFI, or EFI/BOOT on a GBOS_EFI partition)"; return 1; fi
   return 0
 }
@@ -354,7 +392,8 @@ su_efi_umount() { [ "${SU_EFI_MOUNTED:-0}" = 1 ] && { sync; umount "$EFIMNT" 2>/
 # Each step can be redone or undone after a power cut, and undoing twice is harmless:
 #   R forward: back up (copy if small, else rename) to prev/, then rename-over from staging.   undo: prev/path exists -> rename it back over.
 #   A forward: rename from staging.   undo: remove the path.     D forward: rename to prev/.  undo: prev/path exists -> rename it back.
-#   K forward: kernel backup in update/kernel.prev, new kernel written as BOOTX64.NEW, then rename-over BOOTX64.EFI (never missing).
+#   K forward: kernel backup in update/kernel.prev, new kernel written as BOOTX64.NEW, then rename-over BOOTX64.EFI (never missing;
+#     on an ESP without room for two kernels BOOTX64.EFI is deleted first, see su_kernel_put).
 #     undo: kernel.prev differs from the installed kernel -> written as BOOTX64.NEW and renamed over again.
 su_backup() { # path: current file -> prev/path
   mkdir -p "$(dirname "$PREV/$1")"
@@ -388,24 +427,43 @@ su_op_undo() { # op path
   esac
   sync; return 0
 }
+# su_kernel_put SRC HASH: SRC becomes BOOTX64.EFI. Written as BOOTX64.NEW and renamed over it when the EFI partition has room for two
+# kernels; on a small shared ESP (Windows' 100 MB one) the installed kernel is deleted first, only after update/kernel.prev on GBOSSYS
+# was checked to be a copy of it (then a power cut leaves no gbOS86 kernel: the firmware starts the next boot entry, the stick repairs it).
+su_kernel_put() {
+  _kd=$EFIMNT/$KREL; _ph=$2
+  [ "$(su_sha "$_kd/BOOTX64.NEW" 2>/dev/null)" = "$_ph" ] || {
+    rm -f "$_kd/BOOTX64.NEW"
+    _pn=$(su_kb "$(su_size "$1")")
+    if [ "$(su_efi_free_kb)" -lt $(( _pn + 1024 )) ] && [ -f "$_kd/BOOTX64.EFI" ]; then
+      # forward: kernel.prev must be a copy of the kernel deleted here; undo: kernel.prev is the source (its hash is $2)
+      [ "$1" = "$U/kernel.prev" ] || [ "$(su_sha "$U/kernel.prev")" = "$(su_sha "$_kd/BOOTX64.EFI")" ] || { SU_ERR="no checked copy of the installed kernel in update/kernel.prev"; return 1; }
+      su_log "the EFI partition has no room for two kernels: replacing $KREL/BOOTX64.EFI in place (copy in update/kernel.prev)"
+      rm -f "$_kd/BOOTX64.EFI"; sync; su_crashpoint
+    fi
+    cp "$1" "$_kd/BOOTX64.NEW" && su_dropcache && [ "$(su_sha "$_kd/BOOTX64.NEW")" = "$_ph" ] || { rm -f "$_kd/BOOTX64.NEW"; return 1; }
+  }
+  su_crashpoint
+  mv -f "$_kd/BOOTX64.NEW" "$_kd/BOOTX64.EFI" || return 1
+  sync
+}
 su_kernel_forward() {
   _kd=$EFIMNT/$KREL
   [ -f "$U/kernel.prev" ] || { cp "$_kd/BOOTX64.EFI" "$U/kernel.prev.part" && sync && mv -f "$U/kernel.prev.part" "$U/kernel.prev"; } || return 1
   _kh=$(cut -d' ' -f1 "$U/p/k")
   [ "$(su_sha "$_kd/BOOTX64.EFI")" = "$_kh" ] && { rm -f "$_kd/BOOTX64.NEW"; return 0; }
-  [ "$(su_sha "$_kd/BOOTX64.NEW" 2>/dev/null)" = "$_kh" ] || return 1     # written and checked by su_prepare_kernel
-  su_crashpoint
-  mv -f "$_kd/BOOTX64.NEW" "$_kd/BOOTX64.EFI" || return 1
-  sync; SU_REBOOT=1; su_log "kernel replaced ($KREL/BOOTX64.EFI)"
+  # BOOTX64.NEW was written and checked by su_prepare_kernel, or (no room for it) the kernel is copied now from the staged bundle
+  if [ "$(su_sha "$_kd/BOOTX64.NEW" 2>/dev/null)" != "$_kh" ] && [ -z "${SU_KINPLACE:-}" ]; then return 1; fi
+  su_kernel_put "$ST/files/EFI/BOOTX64.EFI" "$_kh" || return 1
+  SU_REBOOT=1; su_log "kernel replaced ($KREL/BOOTX64.EFI)"
 }
 su_kernel_undo() {
   _kd=$EFIMNT/$KREL
   [ -f "$U/kernel.prev" ] || { rm -f "$_kd/BOOTX64.NEW"; return 0; }   # the switch never got to the kernel: drop the prepared copy
   _kh=$(su_sha "$U/kernel.prev")
   [ "$(su_sha "$_kd/BOOTX64.EFI")" = "$_kh" ] && { rm -f "$_kd/BOOTX64.NEW"; return 0; }
-  cp "$U/kernel.prev" "$_kd/BOOTX64.NEW" && su_dropcache && [ "$(su_sha "$_kd/BOOTX64.NEW")" = "$_kh" ] || { SU_ERR="could not restore the previous kernel"; return 1; }
-  mv -f "$_kd/BOOTX64.NEW" "$_kd/BOOTX64.EFI" || return 1
-  sync; SU_REBOOT=1; su_log "previous kernel restored ($KREL/BOOTX64.EFI)"
+  su_kernel_put "$U/kernel.prev" "$_kh" || { SU_ERR="could not restore the previous kernel"; return 1; }
+  SU_REBOOT=1; su_log "previous kernel restored ($KREL/BOOTX64.EFI)"
 }
 su_fail_cleanup() { # before the switch started: drop the written kernel copy and the plan
   [ -n "${KREL:-}" ] && [ -n "${EFIMNT:-}" ] && rm -f "$EFIMNT/$KREL/BOOTX64.NEW"
@@ -453,14 +511,20 @@ su_make_plan() {
   return 0
 }
 su_prepare_kernel() { # writes BOOTX64.NEW (checked) when the set's kernel differs from the installed one
-  SU_KCHANGE=
+  SU_KCHANGE=; SU_KINPLACE=
   su_efi_mount || return 1
   _kh=$(cut -d' ' -f1 "$U/p/k"); _ks=$(cut -d' ' -f2 "$U/p/k")
   if [ "$(su_sha "$EFIMNT/$KREL/BOOTX64.EFI")" = "$_kh" ]; then rm -f "$EFIMNT/$KREL/BOOTX64.NEW"; return 0; fi
   [ -f "$U/p/kdelivered" ] || { SU_ERR="the set has another kernel than the installed one, but the bundle does not include it"; return 1; }
   rm -f "$EFIMNT/$KREL/BOOTX64.NEW"
-  _ef=$(su_free_kb "$EFIMNT")
-  [ "${_ef:-0}" -ge $(( $(su_kb "$_ks") + 1024 )) ] || { SU_ERR="the EFI partition has only ${_ef:-0} KB free; the new kernel needs $(su_kb "$_ks") KB"; return 1; }
+  _ef=$(su_efi_free_kb)
+  if [ "$_ef" -lt $(( $(su_kb "$_ks") + 1024 )) ]; then
+    # no room for the new kernel beside the old one: it replaces it in place during the switch (su_kernel_put)
+    _eo=$(su_kb "$(su_size "$EFIMNT/$KREL/BOOTX64.EFI")")
+    [ $(( _ef + _eo )) -ge $(( $(su_kb "$_ks") + 1024 )) ] || { SU_ERR="the EFI partition has only $_ef KB free (and $_eo KB in the installed kernel); the new kernel needs $(su_kb "$_ks") KB"; return 1; }
+    su_log "the EFI partition has $_ef KB free, too little for the new kernel ($(su_kb "$_ks") KB) beside the old one: it will be replaced in place"
+    SU_KCHANGE=1; SU_KINPLACE=1; return 0
+  fi
   cp "$ST/files/EFI/BOOTX64.EFI" "$EFIMNT/$KREL/BOOTX64.NEW" && su_dropcache \
     && [ "$(su_sha "$EFIMNT/$KREL/BOOTX64.NEW")" = "$_kh" ] || { rm -f "$EFIMNT/$KREL/BOOTX64.NEW"; SU_ERR="writing the new kernel to the EFI partition failed"; return 1; }
   SU_KCHANGE=1
@@ -469,7 +533,7 @@ su_prepare_kernel() { # writes BOOTX64.NEW (checked) when the set's kernel diffe
 su_activate() { # the bundle is in $ST
   su_tty "checking the system update in update.staging (about a minute) ..."
   PUB=$G/sysupdate.pub
-  su_verify_bundle "$ST" "$PUB" "$W/v" || return 1
+  SU_TRUST_STAGED=1 su_verify_bundle "$ST" "$PUB" "$W/v" || return 1
   rm -rf "$U/p"; cp -r "$W/v/p" "$U/p"
   NEWID=$SU_ID
   _nseq=$(su_mval "$U/p" seq); _nb=$(su_mval "$U/p" google_build); _nfp=$(su_mval "$U/p" google_fingerprint)
@@ -662,7 +726,17 @@ su_copy_checked() {
   _fd=$(readlink "/proc/$$/fd/4" 2>/dev/null)
   if [ "$_fd" != "$_cs" ] || [ "$(stat -L -c %h "/proc/$$/fd/4" 2>/dev/null)" != 1 ]; then exec 4<&-; SU_ERR="file changed or has other links: $_cs"; return 1; fi
   mkdir -p "$(dirname "$_cd")"
-  cat <&4 > "$_cd.part"; _r=$?
+  # In chunks, each flushed (conv=fsync) before the next is read: one `cat` of R5's 3.7 GB super.img filled memory with dirty pages
+  # the stick could not take fast enough, and lmkd killed the launcher a minute into staging (boot 18, 2026-11-24). Every 8 chunks
+  # the clean page cache is dropped as well, so the copy (source and target) does not push apps' pages out.
+  : > "$_cd.part"; _r=$?; _cn=0
+  while [ $_r = 0 ]; do
+    _cb=$(su_size "$_cd.part")
+    dd bs=1048576 count=$SU_CHUNK_MB iflag=fullblock conv=fsync <&4 >> "$_cd.part" 2>/dev/null || { _r=1; break; }
+    _ca=$(su_size "$_cd.part")
+    [ "$((_ca - _cb))" -lt $((SU_CHUNK_MB * 1048576)) ] && break   # end of file
+    _cn=$((_cn + 1)); [ $((_cn % 8)) = 0 ] && su_dropclean
+  done
   exec 4<&-
   [ $_r = 0 ] && mv -f "$_cd.part" "$_cd" || { rm -f "$_cd.part"; SU_ERR="copy failed: $_cs"; return 1; }
 }
@@ -739,6 +813,10 @@ cmd_stage() {
     _i=$((_i + 1)); su_progress "copying $_i of $_tot: $_p"
     su_copy_checked "$_src/files/$_p" "$INBOX/$_name.part/files/$_p" || { rm -rf "$INBOX/$_name.part"; su_die "$SU_ERR"; }
     [ "$(su_sha "$INBOX/$_name.part/files/$_p")" = "$_h" ] || { rm -rf "$INBOX/$_name.part"; su_die "hash mismatch after copying $_p"; }
+    # big files: record the check, so the next start does not hash them again (su_skip_checked); drop the hash's read cache
+    if [ "$_s" -gt $SU_CHECKED_MIN ]; then
+      echo "$_h $_s $(su_tailsha "$INBOX/$_name.part/files/$_p") files/$_p" >> "$INBOX/$_name.part/$SU_CHECKED"; su_dropclean
+    fi
   done < "$W/copy"
   # folders the set declares (so the walk at boot finds only declared ones)
   if [ -n "$_k" ]; then
@@ -818,6 +896,7 @@ cmd_info() {
   [ -n "$_ib" ] || _ib=$(su_fp_build "$(sed -n 's/^# build //p' "$G/patched/MANIFEST" 2>/dev/null | head -n 1)")
   echo "google_build=${_ib:-0}"
   _k=$(su_pub_modulus "$G/sysupdate.pub" 2>/dev/null) && echo "pub=$_k" || echo "pub=none"
+  _k=$(su_pub_modulus "$G/report.pub" gbos86-report-key 2>/dev/null) && echo "report_pub=$_k" || echo "report_pub=none"
   echo "free_kb=$(su_free_kb "$G")"
   echo "logs_kb=$(du -sk "$G/logs" 2>/dev/null | cut -f1)"
   if [ -f "$U/state" ]; then echo "pending=$(su_st phase)"; echo "pending_seq=$(su_st seq)"; else echo "pending=none"; fi
@@ -862,8 +941,12 @@ cmd_request() {
   _pr=$(sed -n 's/^prune_logs \([01]\)$/\1/p' "$W/req" | head -n 1)
   _wh=$(sed -En 's/^where (app|shared)$/\1/p' "$W/req" | head -n 1)
   _dp=$(sed -n 's/^deep \([01]\)$/\1/p' "$W/req" | head -n 1)
+  _hd=$(sed -n 's/^hide \([01]\)$/\1/p' "$W/req" | head -n 1)
   # the app's modification warning the user accepted with "Install anyway" (codes: Updater.warningCodes), kept in update/history.txt
   _aw=$(sed -n 's/^accepted_warning \([a-z,]\{1,100\}\)$/\1/p' "$W/req" | head -n 1)
+  _pn=$(sed -n 's/^part \([a-z][a-z0-9_]\{0,35\}\)$/\1/p' "$W/req" | head -n 1)
+  _pbytes=$(sed -n 's/^bytes \([1-9][0-9]\{0,12\}\)$/\1/p' "$W/req" | head -n 1)
+  _prt=$(sed -n 's/^runtime \([01]\)$/\1/p' "$W/req" | head -n 1)
   SU_STATUSF=$W/progress
   respond() { { echo "gbos86-sysupdate-response 1"; echo "id $_id"; echo "state $1"; shift; cat; } > "$_rs.part"; chown "$_uid:$_uid" "$_rs.part"; chmod 600 "$_rs.part"; mv -f "$_rs.part" "$_rs"; }
   echo "working" | respond running
@@ -892,7 +975,55 @@ cmd_request() {
       fi
       [ $_r = 0 ] && su_record_source "$_real" "$_base"
       if [ $_r = 0 ]; then echo "$_o" | tail -n 3 | respond done; else echo "$_o" | tail -n 5 | respond failed; fi;;
+    report)
+      # the user's text in files/report-desc.txt (the app's own, owner checked); the result in files/report/ (old ones deleted)
+      _rdf=$_ad/files/report-desc.txt
+      if [ -f "$_rdf" ] && [ ! -L "$_rdf" ] && [ "$(stat -c %u "$_rdf")" = "$_uid" ]; then head -c 8192 "$_rdf" > "$W/desc"; else : > "$W/desc"; fi
+      _rod=$_ad/files/report; rm -rf "$_rod"; mkdir -p "$_rod"; chown "$_uid:$_uid" "$_rod"; chmod 700 "$_rod"
+      echo "collecting the logs ..." | respond running
+      _o=$( ( set -- report "$G" "$_rod" --desc "$W/desc"; if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" "$@"; else sh "$0" "$@"; fi ) 2>&1); _r=$?
+      for _f in "$_rod"/*; do [ -f "$_f" ] && chown "$_uid:$_uid" "$_f" && chmod 600 "$_f"; done
+      if [ $_r = 0 ]; then echo "$_o" | grep -E '^[a-z_]+=' | respond done; else echo "$_o" | tail -n 5 | respond failed; fi;;
+    launcher)
+      # the app hid (1) or showed (0) its launcher icon: Android 10+ otherwise lists a hidden app that requests permissions as an
+      # "App info" placeholder (LauncherAppsService, global show_hidden_icon_apps_enabled, default 1). Only this one setting.
+      case "$_hd" in 1) _sv=0;; 0) _sv=1;; *) echo "bad hide value" | respond failed; exit 1;; esac
+      if settings put global show_hidden_icon_apps_enabled "$_sv" 2>"$W/se"; then echo "show_hidden_icon_apps_enabled=$_sv" | respond done
+      else respond failed < "$W/se"; fi;;
     cleanup) ( set -- cleanup "$G"; if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" "$@"; else sh "$0" "$@"; fi ) 2>&1 | respond done;;
+    cfg-read) ( if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" cfg-read; else sh "$0" cfg-read; fi ) 2>&1 | respond done;;
+    cfg-write)
+      # the boot options the user changed, KEY=value lines in files/cfg-changes.txt (the app's own, owner checked); cfg-write checks
+      # every line against gbos.cfg.default's tags before it writes anything
+      _ccf=$_ad/files/cfg-changes.txt
+      if [ -f "$_ccf" ] && [ ! -L "$_ccf" ] && [ "$(stat -c %u "$_ccf")" = "$_uid" ]; then head -c 4097 "$_ccf" > "$W/cfgchg"; rm -f "$_ccf"
+      else echo "no changes from the app" | respond failed; exit 1; fi
+      _o=$( ( if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" cfg-write "$W/cfgchg"; else sh "$0" cfg-write "$W/cfgchg"; fi ) 2>&1); _r=$?
+      if [ $_r = 0 ]; then echo "$_o" | respond done; else echo "$_o" | su_cfg_failmsg | respond failed; fi;;
+    super-part)
+      # one partition of the installed super.img (and, runtime 1, gbos/installer/ota) for the app's Google-delta path, into the app's
+      # own files/<path>/ (a folder the app made; owner and mode set to the app's)
+      case "/$_rel/" in */../*|*/./*|//) echo "bad path" | respond failed; exit 1;; esac
+      _base=$(realpath "$_ad/files" 2>/dev/null); _real=$(realpath "$_base/$_rel" 2>/dev/null)
+      case "$_real" in "$_base"/?*) ;; *) echo "the folder must be in the app's own files" | respond failed; exit 1;; esac
+      [ -d "$_real" ] && [ ! -L "$_real" ] && [ "$(stat -c %u "$_real")" = "$_uid" ] || { echo "not the app's folder" | respond failed; exit 1; }
+      [ -n "$_pn" ] && [ -n "$_pbytes" ] || { echo "part and bytes needed" | respond failed; exit 1; }
+      echo "reading $_pn from super.img ..." | respond running
+      _o=$( ( set -- super-part "$G" "$_pn" "$_pbytes" "$_real/$_pn.img"; [ "$_prt" = 1 ] && set -- "$@" "$_real/ota"
+              if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" "$@"; else sh "$0" "$@"; fi ) 2>&1); _r=$?
+      chown -R "$_uid:$_uid" "$_real/$_pn.img" "$_real/ota" 2>/dev/null; chmod 600 "$_real/$_pn.img" 2>/dev/null
+      [ -d "$_real/ota" ] && chmod -R u+rwX,go-rwx "$_real/ota" 2>/dev/null
+      if [ $_r = 0 ]; then echo "$_o" | respond done; else echo "$_o" | tail -n 3 | respond failed; fi;;
+    ota-open|ota-close)
+      # the Updater app's Google-delta download (Updater.googleDelta): lift BLOCK_OTA's hosts lines while it runs; no input from the app
+      _o=$( ( set -- ota-hosts "${_act#ota-}"; if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" "$@"; else sh "$0" "$@"; fi ) 2>&1); _r=$?
+      su_log "app: ota-hosts ${_act#ota-}: $(echo "$_o" | tail -n 1)"
+      if [ $_r = 0 ]; then echo "$_o" | respond done; else echo "$_o" | tail -n 3 | respond failed; fi;;
+    cfg-restore|cfg-restore-dismiss)
+      # the boot options menu 1 kept (gbos.cfg.before-update): set them back, or (dismiss) stop offering them; no input from the app
+      _o=$( ( set -- cfg-restore; [ "$_act" = cfg-restore-dismiss ] && set -- cfg-restore --dismiss
+              if [ -n "${SU_BB:-}" ]; then "$SU_BB" sh "$0" "$@"; else sh "$0" "$@"; fi ) 2>&1); _r=$?
+      if [ $_r = 0 ]; then echo "$_o" | respond done; else echo "$_o" | su_cfg_failmsg | respond failed; fi;;
     *) echo "unknown action '$_act'" | respond failed;;
   esac
 }
@@ -939,23 +1070,45 @@ cmd_cleanup() {
 # with pm, like the KernelSU manager. Skipped when the same APK (by sha256) was installed before. Log: logs/boot-N/updater-app.txt.
 cmd_install_app() {
   su_gbos "${1:-}"; _n=${2:-0}
-  _apk=$G/gbos86-updater.apk; _log=$G/logs/boot-$_n/updater-app.txt; _stamp=/data/local/tmp/.gbos86-updater.sha256
+  _apk=$G/gbos86-updater.apk; _log=$G/logs/boot-$_n/updater-app.txt; _ta=${SU_APP_TMP:-/data/local/tmp}; _stamp=$_ta/.gbos86-updater.sha256
   [ -f "$_apk" ] || exit 0
   { echo "mounts: $SU_PI: $(su_mntline "$SU_PI")"; echo "mounts: $SU_RW_DIR/stick: $(su_mntline "$SU_RW_DIR/stick")"; } >> "$_log" 2>/dev/null
   _h=$(su_sha "$_apk")
   if pm path "$SU_PKG" >/dev/null 2>&1 && [ "$(cat "$_stamp" 2>/dev/null)" = "$_h" ]; then echo "updater app $_h already installed" >> "$_log"
   else
-    cp "$_apk" /data/local/tmp/gbos86-updater.apk || exit 1
+    cp "$_apk" "$_ta/gbos86-updater.apk" || exit 1
     _new=1; pm path "$SU_PKG" >/dev/null 2>&1 && _new=0
-    _o=$(pm install -r /data/local/tmp/gbos86-updater.apk 2>&1)
+    _o=$(pm install -r "$_ta/gbos86-updater.apk" 2>&1)
     echo "pm install gbos86-updater.apk ($_h): $_o" >> "$_log"
-    rm -f /data/local/tmp/gbos86-updater.apk
+    # The installed app is signed with another key (the first Updater builds were signed with a key that is gone; releases since
+    # 2026-12-18 use a new one): Android refuses to update it in place. Uninstall it (its settings go with it) and install this one.
+    # Only for that error, and only once.
+    case "$_o" in *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*"signatures do not match"*|*INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES*)
+      echo "installed Updater is signed with another key: uninstalling it, then installing this one" >> "$_log"
+      pm uninstall "$SU_PKG" >> "$_log" 2>&1
+      _new=1
+      _o=$(pm install -r "$_ta/gbos86-updater.apk" 2>&1)
+      echo "pm install gbos86-updater.apk ($_h) after uninstall: $_o" >> "$_log";;
+    esac
+    rm -f "$_ta/gbos86-updater.apk"
     case "$_o" in *Success*)
       echo "$_h" > "$_stamp"
       # first install only (a later "don't allow" stays): let it show the "update available" notification
       [ $_new = 1 ] && pm grant "$SU_PKG" android.permission.POST_NOTIFICATIONS >> "$_log" 2>&1;;
     esac
   fi
+  # Exempt it from app standby and doze, every start (idempotent; the list lives in /data/system/deviceidle.xml). Installed by pm and
+  # never opened, it stayed in the NEVER standby bucket, so its jobs (the check after start, the cleanup) did not run on time
+  # (JobScheduler "still in NEVER bucket", "0 EJ quota" after each reinstall, boots 16-19, 2026-11-24).
+  cmd deviceidle whitelist +"$SU_PKG" >> "$_log" 2>&1 || echo "deviceidle whitelist +$SU_PKG failed" >> "$_log"
+  # The Settings entry (hook.sh gbos_settings_updater_entry): is the static overlay of Settings known and enabled? ([x] = enabled)
+  { echo "overlays of com.android.settings:"; cmd overlay list com.android.settings 2>&1 | head -n 20; } >> "$_log" 2>&1
+  # Per user (the desktop user is 10, started after this runs): the overlay and the value Settings' System page reads.
+  for _u in $(pm list users 2>/dev/null | sed -n 's/.*UserInfo{\([0-9][0-9]*\):.*/\1/p'); do
+    { echo "user $_u: $(cmd overlay list --user "$_u" com.android.settings 2>&1 | grep gbos86 | tr '\n' ' ')" \
+        "config_additional_system_update_setting_enable=$(cmd overlay lookup --user "$_u" com.android.settings com.android.settings:bool/config_additional_system_update_setting_enable 2>&1 | tr '\n' ' ')"
+    } >> "$_log" 2>&1
+  done
   # the app's update check at startup (its own BOOT_COMPLETED receiver does not run until the app was opened once). The app decides
   # (Settings: "Check when the laptop starts") and waits for the network itself.
   am broadcast -a org.gbos86.updater.BOOT_CHECK -n "$SU_PKG/.BootReceiver" -f 0x20 >> "$_log" 2>&1
@@ -980,6 +1133,179 @@ cmd_boot_ok() {
   su_commit
   [ -n "$SU_TEST" ] || am broadcast -a org.gbos86.updater.BOOT_CHECK -n "$SU_PKG/.BootReceiver" -f 0x20 >/dev/null 2>&1   # the app: show it, clean up
   return 0
+}
+
+# ---------------------------------------------------------------------------------------------------------------- bug report
+# report G OUTDIR [--desc FILE] [--boots N] [--id-file FILE]: the app's "Bug report" card (docs/bug-report-plan.md). Collects the
+# user's text, this laptop's model and specs, the update state and the newest N boots' logs (default 2: this start so far, the one
+# before), redacts serial numbers, MAC addresses, Wi-Fi names, e-mail addresses and account names (each value becomes a stable token,
+# MAC-1, SERIAL-2 ...), writes REPORT.md (the entry point, for a person or Claude Code) and packs OUTDIR/gbos86-report-ID-TIME.tar.gz.
+# The app encrypts that file for the maintainer before it leaves the app's private folder. Root only: the logs are root-only.
+SU_REPORT_ID=${SU_REPORT_ID:-/data/misc/gbos86/report-id}
+SU_REPORT_MAXFILE=4194304        # a log file's last 4 MiB at most (logcat rotates at 1 MiB, kmsg.log of a long session can be bigger)
+su_report_id() { # FILE: a random id made once (not a serial: it only tells reports of one laptop apart)
+  _rf=$1
+  if ! grep -qE '^gbos86-[0-9a-f]{8}$' "$_rf" 2>/dev/null; then
+    mkdir -p "${_rf%/*}" 2>/dev/null && chmod 700 "${_rf%/*}" 2>/dev/null
+    echo "gbos86-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" > "$_rf" 2>/dev/null; chmod 600 "$_rf" 2>/dev/null
+  fi
+  _ri=$(head -n 1 "$_rf" 2>/dev/null); case "$_ri" in gbos86-????????) echo "$_ri";; *) echo "gbos86-unknown";; esac
+}
+su_report_redact() { # stdin -> stdout; one awk process per report so the tokens stay the same in every file (MAP keeps them)
+  ${SU_AWK:-awk} -v mapf="$1" '
+    BEGIN { while ((getline l < mapf) > 0) { split(l, a, "\t"); map[a[1] SUBSEP a[2]] = a[3]; n = a[3]; sub(/.*-/, "", n); if (n + 0 > cnt[a[1]]) cnt[a[1]] = n + 0 }; close(mapf) }
+    function tok(kind, val,   k) { k = kind SUBSEP val; if (!(k in map)) { cnt[kind]++; map[k] = kind "-" cnt[kind]; print kind "\t" val "\t" map[k] > (mapf ".new") }; return map[k] }
+    function red(re, pre, kind,   out, s, v, rs, rl, p) {
+      out = ""; s = $0
+      while (match(s, re)) {
+        rs = RSTART; rl = RLENGTH; v = substr(s, rs, rl); p = 0
+        if (pre != "" && match(v, "^" pre)) p = RLENGTH
+        if (rl - p < 1 || substr(v, p + 1) ~ /^(MAC|SERIAL|SSID|ACCOUNT|EMAIL)-[0-9]+$/) { out = out substr(s, 1, rs + rl - 1); s = substr(s, rs + rl); continue }
+        out = out substr(s, 1, rs - 1) substr(v, 1, p) tok(kind, substr(v, p + 1)); s = substr(s, rs + rl)
+      }
+      $0 = out s
+    }
+    {
+      red("[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f])(:[0-9A-Fa-f][0-9A-Fa-f])(:[0-9A-Fa-f][0-9A-Fa-f])(:[0-9A-Fa-f][0-9A-Fa-f])(:[0-9A-Fa-f][0-9A-Fa-f])", "", "MAC")
+      red("[Ss]erial[Nn]umber[:=] *[^ ,;)]+", "[Ss]erial[Nn]umber[:=] *", "SERIAL")
+      red("serialno[]]?[:=] *[[]?[A-Za-z0-9]+", "serialno[]]?[:=] *[[]?", "SERIAL")
+      red("[Ss][Ss][Ii][Dd][:=] *\"[^\"]+", "[Ss][Ss][Ii][Dd][:=] *\"", "SSID")
+      red("[Ss][Ss][Ii][Dd][:=] *[^ \",;)]+", "[Ss][Ss][Ii][Dd][:=] *", "SSID")
+      red("Account [{]name=[^,}]+", "Account [{]name=", "ACCOUNT")
+      red("[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*[.](com|net|org|edu|gov|io|me|co|uk|pt|br|de|fr|es|it|nl|eu|us|ca|au|in|info|biz)", "", "EMAIL")
+      print
+    }'
+  [ -f "$1.new" ] && { cat "$1.new" >> "$1"; rm -f "$1.new"; }
+  return 0
+}
+su_report_copy() { # SRC DST: a log file, damage-tolerant (FAT: a damaged chain must not stop the report), NULs stripped, last 4 MiB
+  _sz=$(su_size "$1"); _sz=${_sz:-0}
+  if [ "$_sz" -gt $SU_REPORT_MAXFILE ]; then
+    dd if="$1" bs=65536 skip=$(( (_sz - SU_REPORT_MAXFILE) / 65536 )) conv=noerror,sync 2>/dev/null
+  else
+    dd if="$1" bs=65536 conv=noerror,sync 2>/dev/null
+  fi | tr -d '\000' | su_report_redact "$W/redact.map" > "$2"
+  return 0
+}
+# the signals HANDOFF.md readers look for first: label|ERE
+SU_REPORT_SIGNALS='PATCH-STATUS|PATCH-STATUS
+NOT patched|NOT patched
+FAT-CHECK|FAT-CHECK
+FAT-fs error|FAT-fs \(.*\): error|Filesystem has been set read-only
+I/O error|I/O error
+USB disconnect|USB disconnect|usb .*: reset
+kernel BUG/Oops|BUG:|Oops|Call Trace:
+FATAL EXCEPTION|FATAL EXCEPTION
+ANR|ANR in
+native crash|>>> .* <<<|Fatal signal
+Trusty wait|Waited one second for
+BOOT FAILURE|BOOT FAILURE
+sysupdate|gbos-sysupdate:'
+cmd_report() {
+  _rg=; _ro=; _rd=; _rb=2; _rid=$SU_REPORT_ID
+  while [ $# -gt 0 ]; do case "$1" in --desc) _rd=$2; shift 2;; --boots) _rb=$2; shift 2;; --id-file) _rid=$2; shift 2;;
+    -*) su_die "report: unknown option $1";; *) if [ -z "$_rg" ]; then _rg=$1; else _ro=$1; fi; shift;; esac; done
+  su_gbos "$_rg"; su_tmp
+  [ -n "$_ro" ] && [ -d "$_ro" ] || su_die "report: no output folder"
+  case "$_rb" in [1-5]) ;; *) _rb=2;; esac
+  _id=$(su_report_id "$_rid"); _ts=$(date -u +%Y%m%d%H%M 2>/dev/null)
+  _name=gbos86-report-${_id#gbos86-}-$_ts; R=$W/$_name; mkdir -p "$R/logs" "$R/system"; : > "$W/redact.map"
+  # newest boots first; the newest is this start (still being written)
+  _boots=$(ls "$G/logs" 2>/dev/null | grep '^boot-[0-9]*$' | sort -t- -k2 -n | tail -n "$_rb" | sort -t- -k2 -rn)
+  _cur=$(echo "$_boots" | head -n 1)
+  # a previous boot that ended without a clean unmount can have log files longer than their cluster chain; reading past it is a FAT
+  # error that makes the kernel set the volume read-only (su_booted_ok). On a volume mounted dirty, leave the previous boots' big logs.
+  _dirty=0; [ -z "$SU_DEV" ] && SU_DEV=$(awk -v m="$SU_PI" '$2 == m { print $1; exit }' /proc/mounts 2>/dev/null)
+  su_fat_mounted_dirty && _dirty=1
+  _skipped=
+  for _b in $_boots; do
+    mkdir -p "$R/logs/$_b"
+    for _f in "$G/logs/$_b"/*; do
+      [ -f "$_f" ] || continue; _fn=${_f##*/}
+      case "$_fn" in *.gz|*.zip|*.img|*.bin) continue;; esac
+      if [ $_dirty = 1 ] && [ "$_b" != "$_cur" ]; then
+        case "$_fn" in kmsg.log|logcat.txt*|fat-heartbeat.txt) _skipped="$_skipped $_b/$_fn"; continue;; esac
+      fi
+      su_report_copy "$_f" "$R/logs/$_b/$_fn"
+    done
+  done
+  # the system: what is installed and what the updater did
+  cmd_info "$G" 2>&1 | grep -v '^pub=' | su_report_redact "$W/redact.map" > "$R/system/info.txt"
+  ( cmd_audit "$G" ) 2>&1 | head -n 80 > "$R/system/audit.txt"
+  for _f in update/status.txt update/history.txt update/state gbos.cfg; do
+    [ -f "$G/$_f" ] && tail -n 60 "$G/$_f" | su_report_redact "$W/redact.map" > "$R/system/$(echo "$_f" | tr / -)"
+  done
+  [ -f "$G/system.manifest" ] && sed -n '1,12p' "$G/system.manifest" | grep -v '^f ' > "$R/system/manifest-head.txt"
+  [ -n "$SU_TEST" ] || getprop 2>/dev/null | grep -E '^\[(ro\.(build|product|system|vendor|boot|hardware|kernel)|sys\.boot|persist\.sys\.(timezone|locale))' \
+    | su_report_redact "$W/redact.map" > "$R/system/getprop.txt"
+  [ -n "$SU_TEST" ] || { cat /proc/meminfo 2>/dev/null | head -n 5; echo; uptime 2>/dev/null; echo; df -k "$G" /data 2>/dev/null; } > "$R/system/now.txt"
+  # REPORT.md: front matter (facts), the user's words verbatim, the signals with their first file:line, the file list
+  _k=$R/logs/$_cur/kmsg.log
+  _dmi=$(grep -a -m1 -o 'DMI: .*' "$_k" 2>/dev/null | sed 's/^DMI: //')
+  _kv=$(grep -a -m1 -o 'Linux version [^ ]* ([^)]*)' "$_k" 2>/dev/null | sed 's/ (.*//; s/^Linux version //')
+  _kn=$(grep -a -m1 -o 'Linux version .*' "$_k" 2>/dev/null | grep -o '#[0-9][0-9]*' | head -n 1)
+  _cpu=$(grep -a -m1 '^model name' "$R/logs/$_cur/hw.txt" 2>/dev/null | sed 's/^[^:]*: *//')
+  _mem=$(grep -a -m1 '^MemTotal' "$R/logs/$_cur/hw.txt" 2>/dev/null | awk '{ print $2 }')
+  _iv() { sed -n "s/^$1=//p" "$R/system/info.txt" | head -n 1; }
+  {
+    echo "---"
+    echo "gbos86_report: 1"
+    echo "id: $_id"
+    echo "created: $(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"
+    echo "laptop: \"${_dmi:-unknown}\""
+    echo "cpu: \"${_cpu:-unknown}\""
+    echo "ram_kb: ${_mem:-unknown}"
+    echo "kernel: \"${_kv:-unknown} ${_kn}\""
+    echo "set: {seq: $(_iv seq), id: $(_iv set), commit: $(_iv commit), google_build: $(_iv google_build)}"
+    echo "update: {pending: $(_iv pending), last: \"$(_iv last | tr -d '"')\"}"
+    echo "modified: $(sed -n 's/^modified=//p' "$R/system/audit.txt" | head -n 1)"
+    echo "boots: [$(echo "$_boots" | awk -v c="$_cur" '{ printf "%s%s%s", (NR > 1 ? ", " : ""), $0, ($0 == c ? " (current, still running)" : " (previous)") }')]"
+    echo "redacted: [MAC, SERIAL, SSID, ACCOUNT, EMAIL]  # stable tokens: the same value is the same token in every file"
+    [ -n "$_skipped" ] && echo "skipped:$_skipped  # the volume was mounted dirty: a previous boot's open logs could be damaged"
+    echo "---"
+    echo
+    echo "## What the user says"
+    echo
+    if [ -n "$_rd" ] && [ -f "$_rd" ]; then head -c 8192 "$_rd" | tr -d '\000-\010\013-\037\177'; echo; else echo "(no description)"; fi
+    echo
+    echo "## Signals found automatically"
+    echo
+    echo "Count over the included boots, then the first place it appears (open that file at that line first)."
+    echo
+    echo "$SU_REPORT_SIGNALS" | while IFS='|' read -r _lab _re; do
+      [ -n "$_lab" ] || continue
+      _c=0; _first=
+      for _b in $_boots; do
+        for _f in "$R/logs/$_b"/*; do
+          [ -f "$_f" ] || continue
+          _n=$(grep -a -c -E "$_re" "$_f" 2>/dev/null); _n=${_n:-0}
+          [ "$_n" -gt 0 ] || continue
+          _c=$((_c + _n))
+          [ -z "$_first" ] && _first="logs/$_b/${_f##*/}:$(grep -a -n -m1 -E "$_re" "$_f" | cut -d: -f1)"
+        done
+      done
+      if [ $_c -gt 0 ]; then echo "- $_lab: $_c, first at $_first"; else echo "- $_lab: 0"; fi
+    done
+    _cs=$(su_size "$R/logs/$_cur/crash.txt"); echo "- crash.txt (this start): ${_cs:-missing} bytes"
+    echo
+    echo "## Files"
+    echo
+    echo "- logs/boot-N/: the boot's folder exactly as on GBOSSYS (gbos/logs/boot-N), the newest first above. Long logs keep their last 4 MiB."
+    echo "- system/info.txt, audit.txt: sysupdate.sh info and audit (installed set, update state, modifications)."
+    echo "- system/update-status.txt, update-history.txt, update-state: the updater's own records. gbos.cfg: this laptop's settings."
+    echo "- system/manifest-head.txt: the installed set's header (seq, Google build, commit). getprop.txt, now.txt: build properties, memory, disk."
+    echo
+    echo "## Reading it"
+    echo
+    echo "Start with the user's words, then the signals, then the boot folders. In the gbos-x86 repository, AGENTS.md \"Traps\" and"
+    echo "HANDOFF.md use these file names (kmsg.log, stage0-dmesg.txt, logcat.txt*, fat-check.txt ...). The newest boot was still running"
+    echo "when the report was made, so its logs stop at that moment, not at a failure."
+  } > "$R/REPORT.md"
+  ( cd "$R" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum ) > "$R/SHA256SUMS" 2>/dev/null
+  tar -C "$W" -czf "$_ro/$_name.tar.gz.part" "$_name" || su_die "report: packing failed"
+  mv -f "$_ro/$_name.tar.gz.part" "$_ro/$_name.tar.gz"
+  echo "file=$_name.tar.gz"; echo "id=$_id"; echo "size=$(su_size "$_ro/$_name.tar.gz")"
+  echo "seq=$(_iv seq)"; echo "google_build=$(_iv google_build)"
 }
 
 # ---------------------------------------------------------------------------------------------------------------- menu 1 (install.sh)
@@ -1078,9 +1404,254 @@ su_rw_check() { # G: refuse with the reason when G cannot be written (after su_g
   su_die "cannot write $1: $_why (details: logs/boot-N/sysupdate.txt)"
 }
 
+# ---------------------------------------------------------------------------------------------------------------- boot options (gbos.cfg)
+# The Updater app's Settings > Experimental > Boot options (docs/superpowers/specs/2026-12-02-gbos-cfg-editor-design.md). Which options
+# it shows and which values they allow come from "#@" tag lines in usb/gbos.cfg, shipped as gbos/gbos.cfg.default (the laptop's own
+# gbos.cfg is never updated, so it lacks options added later). gbos.cfg is sourced as root by stage0: only tagged keys, only the values
+# their tags allow, and only characters that mean nothing to the shell are ever written.
+SU_CFG_HDR='# Set by the gbOS86 Updater app (Settings > Experimental > Boot options)'
+su_cfg_source() { # G: the file the tags come from (gbos.cfg.default, else gbos.cfg), or nothing
+  for _cs in "$1/gbos.cfg.default" "$1/gbos.cfg"; do [ -f "$_cs" ] && tr -d '\r' < "$_cs" | grep -q '^#@option ' && { echo "$_cs"; return 0; }; done
+  return 0
+}
+# su_cfg_catalog SRC OUT: one line per valid tag block, tab-separated: KEY type on off default pattern max values (each value prefixed
+# with \037). A block runs from "#@option KEY" to the next "#@option" or the end; only #@ lines count. Bad blocks: "skipped KEY: why" on
+# stderr. The tag grammar is the design's; updater-app/.../core/CfgOptions.java implements the same (tools/test_cfg_editor.sh checks both).
+su_cfg_catalog() {
+  awk '
+    function bad(v) { return v ~ /[^A-Za-z0-9._+,\/ %:-]/ || length(v) > 100 }
+    function flush(  r) {
+      if (!open) return
+      open = 0; r = ""
+      if (k !~ /^[A-Z][A-Z0-9_]*$/ || length(k) > 41) r = "bad option name"
+      else if (k in seen) r = "listed twice"
+      else if (lab == "") r = "no #@label"
+      else if (ty == "switch") { if (!hon || !hoff) r = "a switch needs #@on and #@off" }
+      else if (ty == "choice") { if (nv == 0) r = "a choice needs #@values" }
+      else if (ty == "text") { if (pat == "") r = "a text needs #@pattern" }
+      else r = "unknown #@type"
+      if (r == "" && (mx !~ /^[0-9]+$/ || mx + 0 < 1 || mx + 0 > 100)) r = "bad #@max"
+      if (r == "" && (bad(on) || bad(off) || bad(def) || badv)) r = "a value has characters that are not allowed"
+      seen[k] = 1
+      if (r != "") { print "skipped " k ": " r > "/dev/stderr"; return }
+      print k "\t" ty "\t" on "\t" off "\t" def "\t" pat "\t" mx "\t" vals
+    }
+    BEGIN { S = sprintf("%c", 31) }
+    { sub(/\r$/, "") }
+    /^#@/ {
+      t = substr($0, 3); n = t; a = ""
+      if (index(t, " ")) { n = substr(t, 1, index(t, " ") - 1); a = substr(t, index(t, " ") + 1) }
+      sub(/[ \t]+$/, "", a)
+      if (n == "option") { flush(); open = 1; k = a; lab = ""; ty = ""; on = ""; off = ""; hon = 0; hoff = 0; def = ""; pat = ""; mx = 64; vals = ""; nv = 0; badv = 0; next }
+      if (!open) next
+      if (n == "label") lab = a
+      else if (n == "type") ty = a
+      else if (n == "on") { on = a; hon = 1 }
+      else if (n == "off") { off = a; hoff = 1 }
+      else if (n == "default") def = a
+      else if (n == "pattern") pat = a
+      else if (n == "max") mx = a
+      else if (n == "values") {
+        m = (a == "") ? 0 : split(a, p, / \| /)
+        for (i = 1; i <= m; i++) { v = p[i]; e = index(v, "="); if (e) v = substr(v, 1, e - 1); if (bad(v)) badv = 1; vals = vals S v; nv++ }
+      }
+    }
+    END { flush() }' "$1" > "$2.all"
+  : > "$2"
+  for _ck in $(cut -f1 "$2.all"); do
+    _cd=$(awk -F'\t' -v k="$_ck" '$1 == k { print $5; exit }' "$2.all")
+    _cp=$(awk -F'\t' -v k="$_ck" '$1 == k && $2 == "text" { print $6; exit }' "$2.all")
+    if [ -n "$_cp" ] && { echo | grep -Eq -e "^($_cp)\$" 2>/dev/null; [ $? = 2 ]; }; then echo "skipped $_ck: #@pattern does not compile" >&2
+    elif _cw=$(su_cfg_check "$2.all" "$_ck" "$_cd"); then awk -F'\t' -v k="$_ck" '$1 == k' "$2.all" >> "$2"
+    else echo "skipped $_ck: #@default $_cw" >&2; fi
+  done
+}
+su_cfg_check() { # CATALOG KEY VALUE: nothing and 0 when the option allows VALUE, else the reason and 1
+  _cl=$(awk -F'\t' -v k="$2" '$1 == k { print; exit }' "$1")
+  [ -n "$_cl" ] || { echo "is not an option the app may change"; return 1; }
+  _cv=$3
+  case "$_cv" in *[!A-Za-z0-9._+,/\ %:-]*) echo "has characters that are not allowed"; return 1;; esac
+  [ ${#_cv} -le 100 ] || { echo "is longer than 100 characters"; return 1; }
+  case "$(printf '%s\n' "$_cl" | cut -f2)" in
+    switch) [ "$_cv" = "$(printf '%s\n' "$_cl" | cut -f3)" ] || [ "$_cv" = "$(printf '%s\n' "$_cl" | cut -f4)" ] || { echo "is not on or off"; return 1; };;
+    choice) printf '%s\n' "$_cl" | cut -f8 | tr '\037' '\n' | tail -n +2 | grep -qxF -e "$_cv" || { echo "is not one of its choices"; return 1; };;
+    text) [ -z "$_cv" ] && return 0
+          [ ${#_cv} -le "$(printf '%s\n' "$_cl" | cut -f7)" ] || { echo "is too long"; return 1; }
+          printf '%s\n' "$_cv" | grep -Eq -e "^($(printf '%s\n' "$_cl" | cut -f6))\$" || { echo "is not in the expected form"; return 1; };;
+    *) echo "has an unknown type"; return 1;;
+  esac
+  return 0
+}
+su_cfg_cur() { # CFG KEY: the value of the last active KEY= line (one pair of surrounding quotes removed); 1 when there is none
+  _cc=$(grep "^$2=" "$1" 2>/dev/null | tail -n 1 | tr -d '\r')
+  [ -n "$_cc" ] || return 1
+  _cc=${_cc#*=}
+  case "$_cc" in \"*\") _cc=${_cc#\"}; _cc=${_cc%\"};; \'*\') _cc=${_cc#\'}; _cc=${_cc%\'};; esac
+  printf '%s\n' "$_cc"
+}
+# cfg-read [--gbos G]: source=, dmi_product=, the tag source's #@ lines as they are, then "cur KEY=value" for each tagged key that
+# gbos.cfg sets.
+cmd_cfg_read() {
+  _cg=; [ "${1:-}" = --gbos ] && _cg=${2:-}
+  su_gbos "$_cg"; su_tmp
+  _src=$(su_cfg_source "$G")
+  if [ -n "$_src" ]; then echo "source=${_src##*/}"; else echo source=none; fi
+  echo "dmi_product=$(head -n 1 "${SYSUPDATE_DMI:-/sys/class/dmi/id/product_name}" 2>/dev/null | tr -d '\r')"
+  [ -n "$_src" ] || return 0
+  tr -d '\r' < "$_src" | grep '^#@'
+  for _ck in $(tr -d '\r' < "$_src" | sed -n 's/^#@option \([A-Z][A-Z0-9_]*\)[ 	]*$/\1/p' | awk '!s[$0]++'); do
+    _cv=$(su_cfg_cur "$G/gbos.cfg" "$_ck") && echo "cur $_ck=$_cv"
+  done
+  su_cfg_catalog "$_src" "$W/cat" 2> "$W/catlog" > /dev/null
+  su_cfg_saved "$G" "$W/cat"
+  grep '^skipped ' "$W/catlog"   # tag blocks left out, with the reason
+  return 0
+}
+# su_cfg_saved G CATALOG: the values menu 1 kept in gbos.cfg.before-update (install.sh write_installed_cfg) for the app to offer back:
+# "saved KEY=value" for each tagged option that file sets to a value the tags allow, "saved_bad KEY" for one they no longer allow.
+su_cfg_saved() {
+  [ -f "$1/gbos.cfg.before-update" ] || return 0
+  for _sk in $(cut -f1 "$2"); do
+    _sv=$(su_cfg_cur "$1/gbos.cfg.before-update" "$_sk") || continue
+    if su_cfg_check "$2" "$_sk" "$_sv" > /dev/null; then echo "saved $_sk=$_sv"; else echo "saved_bad $_sk"; fi
+  done
+}
+su_cfg_failmsg() { # stdin: a failed cfg-write's output (with su_stick_rw's mount lines): only the reasons, for the app to show
+  awk '/^refused/ { r = r $0 "\n" } /^sysupdate: ERROR: / { e = e substr($0, 19) "\n" } { l[NR % 3] = $0 }
+    END { if (r != "") printf "%s", r; else if (e != "") printf "%s", e; else for (i = NR - 2; i <= NR; i++) if (i > 0) print l[i % 3] }'
+}
+# cfg-write CHANGES [--gbos G]: CHANGES has KEY=value lines (at most 40 lines, 4096 bytes). Every line is checked against the tags
+# first; one bad line and nothing is written ("refused ..." lines, exit 1). Then gbos.cfg is copied to gbos.cfg.bak and rewritten
+# through gbos.cfg.part: each key's last active line is replaced, a key gbos.cfg does not set is appended under SU_CFG_HDR, every other
+# line stays as it was. Written lines end in a plain newline even in a CRLF file, so their values source without a CR. Prints
+# cfg-read's answer.
+cmd_cfg_write() {
+  _chg=${1:-}; _cg=; [ "${2:-}" = --gbos ] && _cg=${3:-}
+  [ -n "$_chg" ] && [ -f "$_chg" ] || su_die "usage: cfg-write CHANGES [--gbos G]"
+  su_need_root; su_gbos "$_cg"; su_tmp
+  [ -f "$G/gbos.cfg" ] || { echo "refused: there is no gbos.cfg in $G"; exit 1; }
+  _src=$(su_cfg_source "$G")
+  [ -n "$_src" ] || { echo "refused: this system has no boot option descriptions yet (update gbOS86)"; exit 1; }
+  [ "$(wc -c < "$_chg")" -le 4096 ] || { echo "refused: the changes are longer than 4096 bytes"; exit 1; }
+  [ "$(wc -l < "$_chg")" -le 40 ] || { echo "refused: more than 40 changes"; exit 1; }
+  su_cfg_catalog "$_src" "$W/cat" 2>/dev/null
+  _bad=0; : > "$W/ok"
+  while IFS= read -r _l || [ -n "$_l" ]; do
+    [ -n "$_l" ] || continue
+    case "$_l" in *=*) ;; *) echo "refused: a change is not KEY=value"; _bad=1; continue;; esac
+    _k=${_l%%=*}; _v=${_l#*=}
+    printf '%s\n' "$_k" | grep -Eqx '[A-Z][A-Z0-9_]{0,40}' || { echo "refused: a change has a bad option name"; _bad=1; continue; }
+    _why=$(su_cfg_check "$W/cat" "$_k" "$_v") || { echo "refused $_k: the value $_why"; _bad=1; continue; }
+    printf '%s\n' "$_l" >> "$W/ok"
+  done < "$_chg"
+  [ $_bad = 0 ] || exit 1
+  su_rw_check "$G"
+  cp "$G/gbos.cfg" "$W/new" || su_die "cannot read $G/gbos.cfg"
+  while IFS= read -r _l; do
+    _k=${_l%%=*}; _v=${_l#*=}
+    case "$_v" in *' '*) _nl="$_k=\"$_v\"";; *) _nl="$_k=$_v";; esac
+    _n=$(grep -n "^$_k=" "$W/new" | tail -n 1 | cut -d: -f1)
+    if [ -n "$_n" ]; then
+      SU_CFG_N=$_n SU_CFG_LINE=$_nl awk '{ if (NR == ENVIRON["SU_CFG_N"] + 0) print ENVIRON["SU_CFG_LINE"]; else print }' "$W/new" > "$W/new2" \
+        && mv -f "$W/new2" "$W/new" || su_die "cannot rewrite gbos.cfg"
+    else
+      [ -s "$W/new" ] && [ "$(tail -c 1 "$W/new" | od -An -tx1 | tr -d ' \n')" != 0a ] && echo >> "$W/new"
+      grep -qxF "$SU_CFG_HDR" "$W/new" || echo "$SU_CFG_HDR" >> "$W/new"
+      printf '%s\n' "$_nl" >> "$W/new"
+    fi
+  done < "$W/ok"
+  cp "$G/gbos.cfg" "$G/gbos.cfg.bak" && cp "$W/new" "$G/gbos.cfg.part" && sync && mv -f "$G/gbos.cfg.part" "$G/gbos.cfg" && sync \
+    || su_die "writing $G/gbos.cfg failed (the previous one is in gbos.cfg.bak)"
+  su_log "boot options changed by the app: $(tr '\n' ' ' < "$W/ok")"
+  [ -n "${SU_CFG_NOREAD:-}" ] || cmd_cfg_read --gbos "$G"
+}
+# cfg-restore [--dismiss] [--gbos G]: sets each tagged option gbos.cfg.before-update sets (menu 1's copy of the laptop's previous
+# gbos.cfg) back to that value, through cfg-write; values the tags no longer allow are left out (cfg-read lists them as saved_bad).
+# --dismiss changes nothing. Either way the file then becomes gbos.cfg.before-update.done, so the app stops offering it. Prints
+# cfg-read's answer.
+cmd_cfg_restore() {
+  _cg=; _dis=0
+  while [ $# -gt 0 ]; do case "$1" in --dismiss) _dis=1; shift;; --gbos) _cg=${2:-}; shift 2;; *) su_die "cfg-restore: unknown option $1";; esac; done
+  su_need_root; su_gbos "$_cg"; su_tmp
+  [ -f "$G/gbos.cfg.before-update" ] || { echo "refused: there are no saved boot options"; exit 1; }
+  su_rw_check "$G"
+  if [ $_dis = 0 ]; then
+    _src=$(su_cfg_source "$G")
+    [ -n "$_src" ] || { echo "refused: this system has no boot option descriptions yet (update gbOS86)"; exit 1; }
+    su_cfg_catalog "$_src" "$W/cat" 2>/dev/null
+    su_cfg_saved "$G" "$W/cat" | sed -n 's/^saved //p' > "$W/restore"
+    [ -s "$W/restore" ] && SU_CFG_NOREAD=1 cmd_cfg_write "$W/restore" --gbos "$G"
+  fi
+  mv -f "$G/gbos.cfg.before-update" "$G/gbos.cfg.before-update.done" && sync || su_die "cannot set gbos.cfg.before-update aside"
+  if [ $_dis = 0 ]; then su_log "boot options restored from gbos.cfg.before-update"; else su_log "saved boot options dismissed"; fi
+  cmd_cfg_read --gbos "$G"
+}
+
+# super-part G NAME BYTES OUT [RUNTIME_OUT]: the first BYTES of logical partition NAME (e.g. system_a) of the installed super.img,
+# found through super.layout, to the file OUT; with RUNTIME_OUT also a copy of gbos/installer/ota (AOSP's ota_extractor, from the
+# signed set). For the app's Google-delta path (GoogleDelta.java): the app applies Google's delta OTA to these partitions itself,
+# as its own user; this only reads Google's public partitions out of super.img. BYTES is at most the partition's size.
+cmd_super_part() {
+  su_gbos "$1"; _sn=$2; _sb=$3; _so=$4; _sr=${5:-}
+  case "$_sn" in [a-z]*) ;; *) su_die "bad partition name";; esac
+  echo "$_sn" | grep -qE '^[a-z][a-z0-9_]{0,35}$' || su_die "bad partition name"
+  echo "$_sb" | grep -qE '^[1-9][0-9]{0,12}$' || su_die "bad size"
+  [ -f "$G/super.img" ] && [ -f "$G/super.layout" ] || su_die "no installed super.img/super.layout"
+  _sl=$(awk -v n="$_sn" '$1 == n { print $2, $3; exit }' "$G/super.layout")
+  [ -n "$_sl" ] || su_die "super.layout has no partition $_sn"
+  _ss=${_sl% *}; _sc=${_sl#* }
+  [ "$_sb" -le $((_sc * 512)) ] || su_die "$_sn is $((_sc * 512)) bytes, $_sb asked"
+  [ $(((_ss + _sc) * 512)) -le "$(stat -c %s "$G/super.img")" ] || su_die "super.layout does not fit super.img"
+  rm -f "$_so"
+  if [ $((_ss % 2048)) = 0 ]; then
+    dd if="$G/super.img" bs=1048576 skip=$((_ss / 2048)) 2>/dev/null | head -c "$_sb" > "$_so" || su_die "reading $_sn failed"
+  else
+    dd if="$G/super.img" bs=512 skip="$_ss" 2>/dev/null | head -c "$_sb" > "$_so" || su_die "reading $_sn failed"
+  fi
+  [ "$(stat -c %s "$_so")" = "$_sb" ] || { rm -f "$_so"; su_die "reading $_sn: short"; }
+  echo "part $_sn $_sb"
+  if [ -n "$_sr" ]; then
+    [ -f "$G/installer/ota/bin/ota_extractor" ] || su_die "this system has no gbos/installer/ota (the app falls back to Google's full image)"
+    rm -rf "$_sr"; cp -r "$G/installer/ota" "$_sr" || su_die "copying installer/ota failed"
+    echo "runtime $(sed -n 1p "$_sr/VERSION" 2>/dev/null)"
+  fi
+}
+
+# hook.sh's BLOCK_OTA sends Google's OTA hosts (ota.googlezip.net, ota-cacheN) to nothing through a bind-mounted hosts file, so
+# Play services never fetches a Google system update. Google's delta OTAs for the Updater app's Google-delta path are served from
+# the same host (7320 boot 47, 2026-12-07: "Failed to connect to ota.googlezip.net/[::]:443"). `ota-hosts open` takes those lines
+# out of the hosts file while the app downloads; `close` puts back exactly the lines open took out. The file is rewritten in place
+# (the bind mount's own tmpfs file; netd's resolver reads it on every lookup), never unmounted. A restart restores the block anyway
+# (hook.sh writes it fresh), so an app that dies mid-download leaves it open at most until then. Root's record:
+SU_HOSTS=${SU_HOSTS:-/system/etc/hosts}
+SU_HOSTSREC=${SU_HOSTSREC:-/data/misc/gbos86/ota-hosts-open}
+SU_OTA_RE='^(0\.0\.0\.0|::)[[:space:]]+ota(-cache[0-9]+)?\.googlezip\.net[[:space:]]*$'
+cmd_ota_hosts() { # open|close
+  [ -f "$SU_HOSTS" ] || su_die "no $SU_HOSTS"
+  case "$1" in
+    open)
+      _ob=$(grep -E "$SU_OTA_RE" "$SU_HOSTS")
+      if [ -z "$_ob" ]; then echo "Google's update servers are not blocked"; return 0; fi
+      mkdir -p "${SU_HOSTSREC%/*}"; chmod 700 "${SU_HOSTSREC%/*}" 2>/dev/null
+      # the record first: a cut here leaves the file blocked and a record that close re-adds nothing from (lines already there)
+      echo "$_ob" > "$SU_HOSTSREC.part" && mv -f "$SU_HOSTSREC.part" "$SU_HOSTSREC" || su_die "cannot write $SU_HOSTSREC"
+      grep -vE "$SU_OTA_RE" "$SU_HOSTS" > "$SU_HOSTSREC.new"
+      cat "$SU_HOSTSREC.new" > "$SU_HOSTS" || { rm -f "$SU_HOSTSREC.new"; su_die "cannot write $SU_HOSTS"; }
+      rm -f "$SU_HOSTSREC.new"
+      echo "Google's update servers unblocked for the download ($(echo "$_ob" | wc -l) lines)";;
+    close)
+      [ -f "$SU_HOSTSREC" ] || { echo "nothing to restore"; return 0; }
+      { cat "$SU_HOSTS"; grep -E "$SU_OTA_RE" "$SU_HOSTSREC" | while read -r _l; do grep -qxF "$_l" "$SU_HOSTS" || echo "$_l"; done; } > "$SU_HOSTSREC.new"
+      cat "$SU_HOSTSREC.new" > "$SU_HOSTS" || { rm -f "$SU_HOSTSREC.new"; su_die "cannot write $SU_HOSTS"; }
+      rm -f "$SU_HOSTSREC.new" "$SU_HOSTSREC"
+      echo "Google's update servers blocked again";;
+    *) su_die "usage: ota-hosts open|close";;
+  esac
+}
+
 # ---------------------------------------------------------------------------------------------------------------- main
 _cmd=${1:-}; [ $# -gt 0 ] && shift
-case "$_cmd" in stage|cancel|boot-ok) su_stick_rw "$_cmd" "$@";; esac
+case "$_cmd" in stage|cancel|boot-ok|cfg-write|cfg-restore) su_stick_rw "$_cmd" "$@";; esac
 case "$_cmd" in
   boot) [ $# -ge 3 ] || su_die "usage: boot G LOGDIR BOOTN [--efi-dir DIR] [--dev DEV]"; cmd_boot "$@";;
   verify) [ $# -ge 1 ] || su_die "usage: verify BUNDLE [--pub FILE] [--installed G]"; cmd_verify "$@";;
@@ -1091,11 +1662,17 @@ case "$_cmd" in
   boot-ok) cmd_boot_ok "$@";;
   install-app) su_tmp; cmd_install_app "$@";;
   cleanup) cmd_cleanup "$@";;
+  report) cmd_report "$@";;
   audit) cmd_audit "$@";;
   info) su_tmp; cmd_info "$@";;
   setinfo) su_tmp; cmd_setinfo "$@";;
   menu1-check) su_tmp; cmd_menu1_check "$@";;
   menu1-finish) su_tmp; cmd_menu1_finish "$@";;
   stamp-set) cmd_stamp_set "$@";;
+  cfg-read) cmd_cfg_read "$@";;
+  cfg-write) cmd_cfg_write "$@";;
+  cfg-restore) cmd_cfg_restore "$@";;
+  super-part) [ $# -ge 4 ] || su_die "usage: super-part G NAME BYTES OUT [RUNTIME_OUT]"; cmd_super_part "$@";;
+  ota-hosts) [ $# -ge 1 ] || su_die "usage: ota-hosts open|close"; cmd_ota_hosts "$@";;
   *) echo "usage: sh sysupdate.sh {stage BUNDLE|cancel|status|verify BUNDLE} (see the top of this file and docs/system-update.md)" >&2; exit 2;;
 esac
