@@ -170,6 +170,7 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 | 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh`, `tools/test_zram_swap.sh`, `tools/test_ipu6_camera_bridge.sh`, `tools/test_ipu3_input.sh`, `tools/test_ipu6_loopback.sh`, `tools/test_sleep_log.sh` 통과 |
 | `./build.sh` 전체 | 새로 받은 브랜치와 커널 빌드 결과물로 `GBOS_FINGERPRINT=0 ./build.sh --looper --data-size 16`을 끝까지 실행해 이미지(26.4GB)를 만듦. 이미지 조립용 컨테이너는 Alpine 대신 Ubuntu의 같은 도구를 사용 |
 | 이미지 부팅 | QEMU 10.2(UEFI, RAM 4GB, SP5의 DMI, KVM 없음)에서 Android 부팅 완료(`sys.boot_completed=1`)까지 확인. `/data`는 USB의 `GBOS_DATA`, zram 스왑 2.9GB 유지, 메모리 부족이나 충돌 기록 없음, 터치 서비스가 시작되어 장치를 기다림. 화면은 가상 GPU로 그린 것이라 Intel 그래픽은 확인하지 못함. Ubuntu 24.04의 QEMU 8.2에서는 Android `init`이 SIGSEGV로 죽지만, 배포 커널 #68도 똑같으므로 이 변경과 무관함(`docs/proxmox-ve.md`에 적힌 에뮬레이션 문제) |
+| Android의 카메라 인식 | 같은 이미지에 커널 #72, 새 스크립트, 흉내 낸 센서를 넣고 부팅. Android의 카메라 목록(`dumpsys media.camera`)에 전면(Front)과 후면(Back)이 모두 나오고, 쓰지 않으면 센서가 꺼지며, 절전 기록이 시작됨. 에뮬레이션이 느려 화면 처리가 60초 넘게 막히면서 `system_server`가 한 번 다시 시작한 부팅이 있었음(기록에 카메라 관련 흔적 없음). **카메라 앱으로 촬영하는 것은 확인하지 못함** |
 | 실기 | **하지 않음.** 부팅, Wi-Fi, 배터리, 버튼, 카메라 센서 인식, 절전은 실기에서만 확인할 수 있음 |
 
 ## 진행 순서
