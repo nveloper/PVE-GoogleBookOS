@@ -481,10 +481,8 @@ REAR_FAKE=$tmp/rear
 mkdir -p "$REAR_FAKE"
 mount() { return 1; }	# no bind mounts here: add_rear_facing reports and returns 1
 chcon() { return 0; }
-# hook.sh puts a changed copy over the table when there is no Intel GPU; the rear entry must be added to that one too.
-grep() { if [ "$1" = -q ] && [ "$3" = /proc/mounts ]; then return 0; fi; command grep "$@"; }
+umount() { return 1; }
 add_rear_facing > "$tmp/facing.log" 2>&1 && exit 1
-unset -f grep
 merged=$REAR_FAKE/internal_usb_camera_info.txtpb
 head -n "$(wc -l < "$tmp/info.orig")" "$merged" | cmp -s - "$tmp/info.orig"
 [ "$(grep -c '^camera_modules {' "$merged")" -eq 2 ]
@@ -498,6 +496,16 @@ opens=$(tr -cd '{' < "$merged" | wc -c)
 closes=$(tr -cd '}' < "$merged" | wc -c)
 [ "$opens" -eq "$closes" ]
 grep -q 'could not bind-mount' "$tmp/facing.log"
+# hook.sh's own mount (no Intel GPU) cannot be mounted over; it is replaced. tools/test_ipu3_bridge_qemu.py does this for real.
+rm -f "$merged"
+hook_mount=1
+mount() { [ "$hook_mount" = 0 ] && [ "$*" = "-o bind $merged $CAMERA_INFO" ]; }
+umount() { [ "$*" = "$CAMERA_INFO" ] && hook_mount=0; }
+add_rear_facing > "$tmp/facing3.log" 2>&1
+[ "$hook_mount" = 0 ] && [ -s "$merged" ]
+grep -q 'added to .* as FACING_BACK' "$tmp/facing3.log"
+unset -f umount
+mount() { return 1; }
 # A table that already lists the rear id is left alone (no duplicate key for the HAL to reject).
 cp "$merged" "$tmp/info.txtpb"
 rm -f "$merged"

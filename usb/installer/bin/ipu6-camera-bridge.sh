@@ -325,8 +325,11 @@ expose_uvc() {
 
 # Facing: the HAL takes lens data and facing for built-in cameras from $CAMERA_INFO by USB id
 # (one camera per facing). Google's copy lists front cameras only, so bind-mount a copy with
-# the rear entry added (also over the copy that hook.sh mounts when there is no Intel GPU). Focal length and pixel size (REAR_FOCAL, REAR_SIZE, REAR_PIXELS): on the Latitude
-# from the OV8856_0BA801T3 tuning file, record 13 (283 = 2.83 mm, 1.12 um pixels); the aperture is not known
+# the rear entry added. Without an Intel GPU, hook.sh has already mounted a changed copy there, from
+# a file that is gone since the boot ramdisk was deleted. The kernel mounts nothing over a deleted
+# file (ENOENT), so that mount is replaced; its content is in the new copy.
+# Focal length and pixel size (REAR_FOCAL, REAR_SIZE, REAR_PIXELS): on the Latitude from the
+# OV8856_0BA801T3 tuning file, record 13 (283 = 2.83 mm, 1.12 um pixels); the aperture is not known
 # and 2.0 is assumed.
 add_rear_facing() {
     if [ ! -r "$CAMERA_INFO" ]; then
@@ -371,7 +374,8 @@ camera_modules {
 EOF
     chmod 644 "$info"
     chcon u:object_r:vendor_configs_file:s0 "$info" 2>/dev/null || true
-    mount -o bind "$info" "$CAMERA_INFO" || {
+    mount -o bind "$info" "$CAMERA_INFO" 2>/dev/null ||
+        { umount "$CAMERA_INFO" && mount -o bind "$info" "$CAMERA_INFO"; } || {
         echo "WARNING: could not bind-mount $CAMERA_INFO; the rear camera will be listed as external"
         return 1
     }

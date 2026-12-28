@@ -40,15 +40,18 @@ F=/sys/module/fake_ipu3/parameters
 L=/postinstall/gbos/logs/boot-1
 mark() { echo "MARK $(cut -d' ' -f1 /proc/uptime) $* streams=$(cat $F/streams)"; }
 wait_streams() { n=0; while [ "$(cat $F/streams)" != "$1" ] && [ $n -lt "$2" ]; do sleep 1; n=$((n + 1)); done; }
+# As hook.sh without an Intel GPU: a changed copy of the camera table is mounted, and its source is deleted after that.
+I=/vendor/etc/camera/internal_usb_camera_info.txtpb
+sed 's/true/false/' $I > /tmp/info; mount -o bind /tmp/info $I; rm /tmp/info
 mark start
 sh /postinstall/gbos/installer/bin/ipu6-camera-bridge.sh 1 &
 n=0; while ! grep -q '^Bridge ready' $L/camera-bridge-setup.txt 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done
 mark launcher
 wait_streams 0 40; mark idle
 read_camera /dev/video64 12; mark front
-read_camera /dev/video65 35; mark rear
+read_camera /dev/video65 35; mark rear	# long enough for the focus scan (over 12 s here) and the exposure after it
 echo 240 > $F/light
-read_camera /dev/video65 20; mark light
+read_camera /dev/video65 30; mark light
 wait_streams 0 40; mark idle-again
 echo platform > /sys/power/pm_test	# all devices suspend, 5 s later they resume
 if echo freeze > /sys/power/state; then mark suspended; else mark suspend-failed; fi
@@ -56,7 +59,7 @@ echo "SUSPEND success=$(cat /sys/power/suspend_stats/success) fail=$(cat /sys/po
 read_camera /dev/video64 12 > /tmp/a & read_camera /dev/video65 32 > /tmp/b & wait $!; sleep 1
 cat /tmp/a /tmp/b; mark both
 for f in $L/camera-bridge-*.txt; do echo "LOG ${f##*/}"; cat $f; done
-echo "FACING $(grep -c 'FACING_BACK' /vendor/etc/camera/internal_usb_camera_info.txtpb)"
+echo "FACING $(grep -c 'FACING_BACK' $I) $(head -n 1 $I)"
 echo "UEVENT $(cat /sys/class/video4linux/video65/device/uevent | tr '\n' ' ')"
 echo "DMESG"; dmesg | grep -iE 'fake-ipu3|BUG:|WARNING:|Oops|Call Trace'
 echo "MARK end"
@@ -150,7 +153,7 @@ def main():
     focus = [int(v) for v in re.findall(r"^af: focus at (\d+)", out, re.M)]
     check("rear focus (the scene is sharp at 700)", bool(focus) and all(abs(v - 700) <= 32 for v in focus), focus)
     check("suspend", "SUSPEND success=1 fail=0" in out, out[out.find("SUSPEND "):][:30].strip())
-    check("rear listed as the back camera", "FACING 1" in out and "PRODUCT=1209/1/100" in out)
+    check("rear listed as the back camera", "FACING 1 use_hardware_jpeg_decoder: false" in out and "PRODUCT=1209/1/100" in out)
     check("no kernel or launcher problem", not re.search(r"BUG:|WARNING:|Oops|Call Trace|^ERROR", out[out.find("LOG "):], re.M))
     check("machine reached the end", "MARK end" in out)
     print("IPU3_BRIDGE_QEMU_TEST_" + ("FAIL" if failed else "PASS"))
