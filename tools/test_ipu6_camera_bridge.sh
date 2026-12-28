@@ -481,7 +481,8 @@ REAR_FAKE=$tmp/rear
 mkdir -p "$REAR_FAKE"
 mount() { return 1; }	# no bind mounts here: add_rear_facing reports and returns 1
 chcon() { return 0; }
-grep() { if [ "$1" = -q ] && [ "$3" = /proc/mounts ]; then return 1; fi; command grep "$@"; }
+# hook.sh puts a changed copy over the table when there is no Intel GPU; the rear entry must be added to that one too.
+grep() { if [ "$1" = -q ] && [ "$3" = /proc/mounts ]; then return 0; fi; command grep "$@"; }
 add_rear_facing > "$tmp/facing.log" 2>&1 && exit 1
 unset -f grep
 merged=$REAR_FAKE/internal_usb_camera_info.txtpb

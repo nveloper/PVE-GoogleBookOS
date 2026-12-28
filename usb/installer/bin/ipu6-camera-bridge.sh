@@ -325,14 +325,10 @@ expose_uvc() {
 
 # Facing: the HAL takes lens data and facing for built-in cameras from $CAMERA_INFO by USB id
 # (one camera per facing). Google's copy lists front cameras only, so bind-mount a copy with
-# the rear entry added. Focal length and pixel size (REAR_FOCAL, REAR_SIZE, REAR_PIXELS): on the Latitude
+# the rear entry added (also over the copy that hook.sh mounts when there is no Intel GPU). Focal length and pixel size (REAR_FOCAL, REAR_SIZE, REAR_PIXELS): on the Latitude
 # from the OV8856_0BA801T3 tuning file, record 13 (283 = 2.83 mm, 1.12 um pixels); the aperture is not known
 # and 2.0 is assumed.
 add_rear_facing() {
-    if grep -q " $CAMERA_INFO " /proc/mounts; then
-        echo "rear facing: $CAMERA_INFO already replaced"
-        return 0
-    fi
     if [ ! -r "$CAMERA_INFO" ]; then
         echo "WARNING: $CAMERA_INFO missing; the rear camera will be listed as external"
         return 1
