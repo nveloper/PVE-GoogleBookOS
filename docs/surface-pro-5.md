@@ -1,7 +1,7 @@
 # Surface Pro 5 (2017, 모델 1796) 지원
 
-작성: 2026-12-26. **1~3단계(커널과 터치, 절전, 카메라)를 구현했습니다. 실기에서 확인한 것은 아직 없습니다.**
-절전과 카메라는 가상 머신과 흉내 낸 센서로만 시험했으므로, 실기 로그를 보고 조정해야 할 수 있습니다.
+작성: 2026-12-26, 고침: 2026-12-29. **1~4단계(커널과 터치, 절전, 카메라, 자동 회전과 태블릿 모드)를 구현했습니다. 실기에서 확인한 것은 아직 없습니다.**
+절전, 카메라, 자동 회전은 가상 머신과 흉내 낸 하드웨어로만 시험했으므로, 실기 로그를 보고 조정해야 할 수 있습니다.
 
 대상은 **기본형(Core m3-7Y30, RAM 4GB, LTE 없음)**입니다. DMI 제품명은 그냥 `Surface Pro`이고 SKU가 `Surface_Pro_1796`(LTE는 `Surface_Pro_1807`)이므로,
 기기 판별은 반드시 **SKU**로 해야 합니다.
@@ -25,8 +25,10 @@
 | sleep-guard를 SP5에서 실행하지 않음(`SLEEP_GUARD`로 변경 가능), Laptop 7용 카메라 서비스는 Laptop 7에서만 실행 | `usb/hook.sh`의 `gbos_surface_services` |
 | 절전 기록: 잠든 시간, S0ix 시간, 깨운 원인, 배터리 소모 | `usb/surface/sleep-log.sh` |
 | 카메라: 전면(OV5693)과 후면(OV8865)을 Android 카메라로 연결 | `kernel/ipu3-input.c`, `kernel/ipu6-loopback.c`, `usb/installer/bin/ipu6-camera-bridge.sh`, `usb/installer/bin/ipu3/` |
+| 자동 회전: 센서 드라이버(Sensors HAL)가 SP5를 알아보게 하고 SP5용으로 빌드 | `sensors/trogdor/`, `usb/surface/android.hardware.sensors@2.1-trogdor-subhal.so`, `usb/sensor_vendor_overlay.sh` |
+| 태블릿 모드: 커버를 떼거나 뒤로 접으면 Android에 알리는 스위치 | `tabletsw/tablet-switch.c`, `usb/tablet_mode.sh`, `usb/hook.sh`의 `gbos_tablet_mode_config` |
 
-다른 기기에 대한 영향: zram은 RAM이 4GB 이하인 모든 기기에서 켜집니다. Pro 4/5/6, Book, Laptop 1/2는 같은 부품의 드라이버를 함께 얻습니다. sleep-guard는 SP5 외의 Surface에서는 예전처럼 실행됩니다.
+다른 기기에 대한 영향: 자동 회전과 태블릿 모드의 변경은 SP5의 SKU에서만 켜지고, Latitude 7320의 동작은 그대로입니다. zram은 RAM이 4GB 이하인 모든 기기에서 켜집니다. Pro 4/5/6, Book, Laptop 1/2는 같은 부품의 드라이버를 함께 얻습니다. sleep-guard는 SP5 외의 Surface에서는 예전처럼 실행됩니다.
 
 ## 빌드
 
@@ -70,8 +72,8 @@ GBOS_FINGERPRINT=0 ./build.sh --looper --data-size 16  # 데이터가 USB에 저
 | 배터리, 충전 | SAM 경유 ACPI | **안 됨**: `SURFACE_ACPI_NOTIFY` 꺼짐 | 옵션 켬 | 됨 |
 | 전원·볼륨 버튼 | `MSHW0040` | **안 됨**: `INPUT_SOC_BUTTON_ARRAY` 꺼짐 | 옵션 켬 | 됨 |
 | 커버 여닫기로 깨우기 | GPE 0x4F | 안 됨: `SURFACE_GPE` 꺼짐 | 옵션 켬. 아래 주의 참고 | 됨 |
-| Type Cover | USB HID | 키보드·터치패드는 될 것으로 봄 | 태블릿 모드·백라이트 패치 | 됨 |
-| 가속도, 자이로, 조도 | Intel ISH (`8086:9d35`) | 커널 드라이버는 있음 | 4단계: 센서 HAL을 SP5에도 켜고 축 방향 보정 | 됨 |
+| Type Cover | USB HID | 키보드·터치패드는 될 것으로 봄 | 태블릿 모드·백라이트 패치, 커버를 보고 태블릿 모드를 바꾸는 프로그램 | 됨 |
+| 가속도, 자이로, 조도 | Intel ISH (`8086:9d35`) | 커널 드라이버는 있으나 Android가 쓰지 못함 | 센서 HAL을 SP5에도 켬. 축 방향은 실기 확인. 자동 밝기는 켜지 않음 | 됨 |
 | 소리 | HDA | 될 것으로 봄. SP4 보고에는 마이크만 확인 | 변경 없음. 실기 확인 | 됨 |
 
 ## 터치
@@ -144,6 +146,39 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 
 **시험 방법.** 배터리로 10분 이상 화면을 끈 뒤 켜서 `sleep.txt`를 봅니다. 전원 버튼, 커버 열기로 각각 깨워 봅니다.
 
+## 자동 회전과 태블릿 모드
+
+| 상태 | Android | 화면 방향 | 화상 키보드 |
+|---|---|---|---|
+| 커버를 펴서 붙임 | 노트북 | 가로로 고정 | 물리 키보드가 있으므로 나오지 않음 |
+| 커버를 뗌 | 태블릿 | 기울이는 대로 회전 | 글 입력 칸을 누르면 나옴 |
+| 커버를 뒤로 접음 | 태블릿 | 기울이는 대로 회전 | 나옴 |
+| 커버를 닫음 | 덮개 닫힘 | - | - |
+
+"커버를 펴면 가로 고정, 태블릿이면 회전"은 Google이 노트북용으로 정한 동작이며 그대로 두었습니다. 자동 회전 설정은 Google의 기본값이 꺼짐이라 **처음 한 번만** 켭니다. 그 뒤에 빠른 설정에서 끄면 꺼진 채로 있습니다.
+
+1. **센서.** 커널은 ISH의 센서를 HID 센서로 내놓지만 Google의 드라이버는 이를 모릅니다. Latitude 7320에서 자동 회전이 확인된 드라이버를 SP5도 알아보게 했습니다.
+2. **커버.** SP5에는 태블릿 모드 스위치가 Type Cover 안에만 있어서, 커버를 떼면 스위치도 사라져 Android는 노트북으로 압니다. `tablet-switch`가 커버의 유무와 접힘을 보고 가상 스위치를 만들어 알려 줍니다.
+   커버 자체의 스위치는 닫을 때도 "태블릿"이라고 하므로 Android가 무시하게 했습니다.
+3. **지연.** 커버를 떼면 2초 뒤, 뒤로 접으면 0.7초 뒤에 바뀝니다. 절전에서 깨어날 때 커버가 잠깐 끊겼다 붙는 것을 "뗌"으로 보지 않기 위해서입니다. 다시 붙이면 거의 바로 바뀝니다.
+
+뒤로 접은 것은 `045e:09c0` 커버(2017년형)에서만 알 수 있습니다. 다른 Type Cover는 붙임과 뗌만 구별합니다.
+
+**설정(`gbos.cfg`).**
+
+| 설정 | 뜻 |
+|---|---|
+| `SENSOR_ROTATION=90`, `180`, `270` | 화면이 엉뚱한 방향으로 돌 때: 기기를 바로 세웠을 때 화면이 시계 방향으로 몇 도 돌아가 있는지 |
+| `ROTATION_ALWAYS=1` | 커버가 붙어 있어도 회전 |
+| `TABLET_KEYBOARD=0` | 뒤로 접었을 때 화상 키보드를 켜지 않음 |
+| `TABLET_MODE=0` | 태블릿 모드 기능을 끔 |
+| `SENSOR_HAL=0` | 자동 회전을 끔 |
+
+**실기에서만 알 수 있는 것.** 센서가 실제로 잡히는지, 회전 방향이 맞는지, 가지고 있는 커버의 이름과 접힘 값이 예상과 같은지입니다.
+로그는 `gbos/logs/boot-N/`의 `tablet-switch.txt`(커버를 어떻게 보았는지), `tablet-mode.txt`(Android의 상태), `sensors.txt`, `sensor-trial.txt`(센서)입니다.
+
+자동 밝기는 켜지 않았습니다. Latitude 7320용 밝기 곡선은 그 화면에 맞춘 값이라 SP5에는 새로 정해야 합니다.
+
 ## 기본형(4GB)에서의 메모리
 
 저장소의 시험 목록에 RAM이 적힌 기기는 모두 8GB 이상이고, 4GB에서 이 OS가 쓸 만한지는 알려진 바가 없습니다.
@@ -166,8 +201,9 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 | 터치 | 가상의 `1B96:001F` 장치를 QEMU에 만들어 실제 `iptsd-run.sh`와 iptsd로 시험. 두 손가락이 동시에 잡히고, 좌표가 SP5 설정대로 반전되며, 떼면 사라짐. 새 커널에서 32회 중 31회 통과. 1회는 시험 프로그램이 장치를 기다리지 않고 바로 끝났으며, 같은 조건으로 재현되지 않아 원인을 모름 |
 | 카메라 | 흉내 낸 IPU3 수신기와 센서 2개를 QEMU에 만들어(`tools/fake_ipu3.c`) 실제 커널, 실행 스크립트, 브리지(CPU)로 시험(`tools/test_ipu3_bridge_qemu.py`). 두 카메라의 색과 방향이 맞고, 밝기가 안정되며, 후면이 초점 위치를 찾고, 쓰지 않으면 센서가 꺼지고, 모든 장치를 절전시켰다가 깨운 뒤에도 두 카메라가 다시 나옴. GPU 변환은 소프트웨어 Vulkan에서 CPU 변환과 같은 결과(`tools/test_ipu6_gpu.sh`). **실제 센서의 색, 방향, 초점 범위, 속도는 확인하지 못함** |
 | 절전 | 가상 머신의 모든 장치(흉내 낸 카메라 포함)가 절전과 복귀를 마침(커널의 `pm_test`). SP5의 실제 장치는 아님. 기록 스크립트는 흉내 낸 값(`tools/test_sleep_log.sh`)과 커널 #72에서 시험. **S0ix 도달과 실제로 깨어나는지는 확인하지 못함** |
+| 자동 회전과 태블릿 모드 | 흉내 낸 커버, 덮개, 센서 허브를 QEMU에 만들어(`tools/fake_surface_hid.c`) 커널 #72의 실제 드라이버로 시험(`tools/test_surface_tablet_qemu.py`). 커버를 붙이기, 접기, 펴기, 닫기, 떼기, 접은 채로 붙이기, 잠깐 끊김에서 모두 맞는 상태가 나옴. 가속도, 자이로, 조도 센서가 센서 드라이버가 기대하는 형식으로 나오고 10Hz로 돎. **실제 커버와 센서, 회전 방향은 확인하지 못함** |
 | zram | 새 커널로 QEMU에서 시험. 4GB에서 2,879MB가 켜지고 `switch_root` 뒤에도 유지됨. 8GB에서는 켜지지 않음. RAM을 1GB로 줄여 메모리를 채우면 zram 없이는 커널이 멈추고, 있으면 파일이 모두 온전함. **실제로 앱을 쓸 때의 체감은 확인하지 못함** |
-| 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh`, `tools/test_zram_swap.sh`, `tools/test_ipu6_camera_bridge.sh`, `tools/test_ipu3_input.sh`, `tools/test_ipu6_loopback.sh`, `tools/test_sleep_log.sh` 통과 |
+| 스크립트 | `tools/test_iptsd_run.sh`, `tools/test_surface_services.sh`, `tools/test_zram_swap.sh`, `tools/test_ipu6_camera_bridge.sh`, `tools/test_ipu3_input.sh`, `tools/test_ipu6_loopback.sh`, `tools/test_sleep_log.sh`, `tools/test_tablet_switch.sh`, `tools/test_tablet_mode.sh`, `tools/test_sensor_hal_enable.sh` 통과 |
 | `./build.sh` 전체 | 새로 받은 브랜치와 커널 빌드 결과물로 `GBOS_FINGERPRINT=0 ./build.sh --looper --data-size 16`을 끝까지 실행해 이미지(26.4GB)를 만듦. 이미지 조립용 컨테이너는 Alpine 대신 Ubuntu의 같은 도구를 사용 |
 | 이미지 부팅 | QEMU 10.2(UEFI, RAM 4GB, SP5의 DMI, KVM 없음)에서 Android 부팅 완료(`sys.boot_completed=1`)까지 확인. `/data`는 USB의 `GBOS_DATA`, zram 스왑 2.9GB 유지, 메모리 부족이나 충돌 기록 없음, 터치 서비스가 시작되어 장치를 기다림. 화면은 가상 GPU로 그린 것이라 Intel 그래픽은 확인하지 못함. Ubuntu 24.04의 QEMU 8.2에서는 Android `init`이 SIGSEGV로 죽지만, 배포 커널 #68도 똑같으므로 이 변경과 무관함(`docs/proxmox-ve.md`에 적힌 에뮬레이션 문제) |
 | Android의 카메라 인식 | 같은 이미지에 커널 #72, 새 스크립트, 흉내 낸 센서를 넣고 부팅. Android의 카메라 목록(`dumpsys media.camera`)에 전면(Front)과 후면(Back)이 모두 나오고, 쓰지 않으면 센서가 꺼지며, 절전 기록이 시작됨. 에뮬레이션이 느려 화면 처리가 60초 넘게 막히면서 `system_server`가 한 번 다시 시작한 부팅이 있었음(기록에 카메라 관련 흔적 없음). **카메라 앱으로 촬영하는 것은 확인하지 못함** |
@@ -180,7 +216,8 @@ GPIO는 후면이 클럭 139, 리셋 133, 표시등 151이고 전면이 클럭 1
 | 1 (구현함, 실기 확인 전) | 커널 패치·설정·펌웨어, SKU로 기기 판별, sleep-guard와 카메라 서비스 분리, iptsd의 SP5 설정, 4GB용 zram | 부팅, 화면, Wi-Fi, 터치, 배터리, 버튼 |
 | 2 (구현함, 실기 확인 전) | 절전: S0ix 기록, 커버 동작, 절전 뒤 Wi-Fi·터치 복귀 | 절전과 깨우기 반복, 배터리 소모 |
 | 3 (구현함, 실기 확인 전) | 카메라: 센서 인식, 원본 프레임 수신, 브리지와 HAL 연결 | 전면 먼저, 다음 후면. 색, 방향, 초점, 속도 |
-| 4 | 자동 회전, 자동 밝기, 태블릿 모드 | 화면 방향, 화상 키보드 |
+| 4 (구현함, 실기 확인 전) | 자동 회전, 태블릿 모드 | 네 방향으로 돌려 보기, 커버를 떼고 접고 닫기, 화상 키보드, 깨어날 때 화면이 깜박이지 않는지 |
+| 남은 것 | 자동 밝기 | 밝기 곡선 |
 
 각 단계의 결과는 스틱의 `gbos/logs/boot-N/` 로그로 판단합니다. 커널과 모듈은 이 저장소에서 빌드하고, 최종 이미지는 Google OS가 들어가 공유할 수 없으므로 사용자가 `./build.sh`로 만듭니다.
 
