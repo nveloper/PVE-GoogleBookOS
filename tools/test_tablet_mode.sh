@@ -1,6 +1,7 @@
 #!/bin/sh
-# Host tests for the Latitude 7320 tablet mode pieces: usb/tablet_mode.sh (switch parsing, rotation re-apply, on-screen
-# keyboard), the intel_hid option and input report in usb/hwdetect.sh, and the service wiring in usb/hook.sh.
+# Host tests for the tablet mode pieces of the Latitude 7320 and the Surface Pro 5: usb/tablet_mode.sh (switch parsing,
+# rotation re-apply, on-screen keyboard, auto-rotate once), the intel_hid option and input report in usb/hwdetect.sh, and
+# the service wiring in usb/hook.sh. (The Surface's switch program: test_tablet_switch.sh, test_surface_tablet_qemu.py.)
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -139,6 +140,51 @@ GETEVENT_BITS=0000; tm_apply_mode attach
 [ "$(cat "$T/sys/bus/serio/devices/serio0/bind_mode")" = auto ] || fail "bind_mode not restored"
 [ ! -e "$T/state/atkbd_ports" ] || fail "port record not cleared"
 TM_KEYBOARD=ime
+
+# Surface Pro 5: the state is the word of surface/tablet-switch; the on-screen keyboard is forced only while folded back.
+cat >> "$T/devices" <<'EOF'
+
+I: Bus=0003 Vendor=045e Product=09c0 Version=0111
+N: Name="Microsoft Surface Type Cover Tablet Mode Switch"
+H: Handlers=event9
+B: EV=21
+B: SW=2
+
+I: Bus=0006 Vendor=6762 Product=0002 Version=0001
+N: Name="gbOS Tablet Mode Switch"
+H: Handlers=event30
+B: EV=21
+B: SW=2
+EOF
+[ "$(tm_tablet_device)" = /dev/input/event21 ] || fail "Latitude: the first switch is no longer taken"
+TM_COVER=$T/cover
+[ "$(tm_tablet_device)" = /dev/input/event30 ] || fail "Surface: tablet-switch's device not taken"
+TM_DEV=/dev/input/event30
+GETEVENT_BITS=0002
+[ "$(tm_tablet_state)" = unknown ] || fail "Surface: missing cover file not unknown"
+: > "$TM_COVER"
+[ "$(tm_tablet_state)" = unknown ] || fail "Surface: empty cover file not unknown"
+rm -f "$T/run/mode" "$T/state/ime_saved"; echo 0 > "$T/ime"
+if tm_apply_mode start; then fail "Surface: acted on an unknown state"; fi
+ime_after() {
+  echo "$1" > "$TM_COVER"; tm_apply_mode test || fail "Surface: $1 not applied"
+  [ "$(cat "$T/ime")" = "$2" ] || fail "Surface: $1: show_ime_with_hard_keyboard $(cat "$T/ime"), want $2"
+}
+ime_after detached 0; ime_after folded 1; ime_after attached 0; ime_after folded 1; ime_after detached 0; ime_after attached 0
+grep -q 'switch: cover=folded (was detached, test)' "$T/tablet-mode.txt" || fail "Surface: change not logged"
+
+# Auto-rotate: on once per user, then the user's.
+TM_USER=0
+cmd() { [ "$*" = "activity get-current-user" ] && echo "$TM_USER"; }
+settings() { [ "$1 $3 $4 $5" = "--user put system accelerometer_rotation" ] || return 1; echo "$2=$6" >> "$T/autorotate"; }
+tm_autorotate_once; tm_autorotate_once
+TM_USER=10; tm_autorotate_once; tm_autorotate_once
+[ "$(tr '\n' ' ' < "$T/autorotate")" = "0=1 10=1 " ] || fail "auto-rotate: $(cat "$T/autorotate")"
+TM_USER="Error: no service"
+if tm_autorotate_once; then fail "auto-rotate: accepted '$TM_USER' as a user"; fi
+TM_COVER=
+TM_USER=11; tm_autorotate_once
+[ "$(wc -l < "$T/autorotate")" -eq 2 ] || fail "Latitude: auto-rotate setting touched"
 unset -f getevent cmd dumpsys settings timeout
 
 # ---- usb/hwdetect.sh ------------------------------------------------------------------------------------------------
@@ -212,11 +258,49 @@ TABLET_MODE=0
 gbos_tablet_mode_config
 [ -z "$GBOS_TABLET_MODE_START$GBOS_TABLET_MODE_SERVICE" ] || fail "TABLET_MODE=0 still starts the helper"
 unset TABLET_MODE
+[ -z "$GBOS_TABLET_SWITCH_START" ] || fail "tablet-switch started on the Latitude"
 printf 'Latitude 7320\n' > "$T/sys/class/dmi/id/product_name"
 gbos_tablet_mode_config
 [ -z "$GBOS_TABLET_MODE_START$GBOS_TABLET_MODE_SERVICE" ] || fail "helper started on another laptop"
 
+# Surface Pro 5: helper + tablet-switch, no rotation override; the cover's own switch goes into Android's exclude list once.
+NEWROOT=$T/new EXCLUDED=$T/new/vendor/etc/excluded-input-devices.xml
+surface() { # SKU
+  printf 'Microsoft Corporation\n' > "$T/sys/class/dmi/id/sys_vendor"
+  printf 'Surface Pro\n' > "$T/sys/class/dmi/id/product_name"
+  printf '%s\n' "$1" > "$T/sys/class/dmi/id/product_sku"
+  mkdir -p "$T/new/vendor/etc"
+  printf '<!-- power -->\n<devices>\n    <device name="Power Button"/>\n</devices>\n' > "$EXCLUDED"
+  gbos_tablet_mode_config
+}
+GBOS_SENSOR_ROTATION_POLICY_SELECTED=1 GBOS_SENSOR_HAL_SELECTED=1
+surface Surface_Pro_1796
+[ -z "$GBOS_TABLET_MODE_START$GBOS_TABLET_SWITCH_START$GBOS_TABLET_MODE_SERVICE" ] || fail "Surface: started without tablet-switch"
+mkdir -p "$G/surface"; printf '#!/bin/sh\n' > "$G/surface/tablet-switch"; chmod +x "$G/surface/tablet-switch"
+printf '<!-- power -->\n<devices>\n    <device name="Power Button"/>\n    <device name="Microsoft Surface Type Cover Tablet Mode Switch"/>\n</devices>\n' > "$T/excluded"
+for sku in Surface_Pro_1796 Surface_Pro_1807; do
+  surface $sku
+  [ "$GBOS_TABLET_MODE_START" = '    start gbos_tablet_mode' ] || fail "$sku: helper not started"
+  [ "$GBOS_TABLET_SWITCH_START" = '    start gbos_tablet_switch' ] || fail "$sku: tablet-switch not started"
+  echo "$GBOS_TABLET_MODE_SERVICE" > "$T/services"
+  grep -qx 'service gbos_tablet_mode /system/bin/sh /postinstall/gbos/tablet_mode.sh /postinstall/gbos/logs/boot-7/tablet-mode.txt 0 ime /dev/gbos-tablet/cover' "$T/services" ||
+    fail "$sku: $(cat "$T/services")"
+  grep -qx 'service gbos_tablet_switch /system/bin/sh -c "mkdir -p /dev/gbos-tablet; exec /postinstall/gbos/surface/tablet-switch /dev/gbos-tablet/cover >> /postinstall/gbos/logs/boot-7/tablet-switch.txt 2>&1"' "$T/services" ||
+    fail "$sku: $(cat "$T/services")"
+  cmp "$T/excluded" "$EXCLUDED" || fail "$sku: exclude list"
+done
+ROTATION_ALWAYS=1; surface Surface_Pro_1796; unset ROTATION_ALWAYS
+case "$GBOS_TABLET_MODE_SERVICE" in *'tablet-mode.txt 1 ime /dev/gbos-tablet/cover'*) ;; *) fail "ROTATION_ALWAYS=1 ignored" ;; esac
+GBOS_SENSOR_HAL_SELECTED=0; surface Surface_Pro_1796   # /vendor is read-only then: leave it alone
+if grep -q 'Type Cover' "$EXCLUDED"; then fail "exclude list written without the vendor overlay"; fi
+GBOS_SENSOR_HAL_SELECTED=1
+for sku in Surface_Pro_4 Surface_Pro_6_1796_Consumer ''; do
+  surface "$sku"
+  [ -z "$GBOS_TABLET_MODE_START$GBOS_TABLET_SWITCH_START$GBOS_TABLET_MODE_SERVICE" ] || fail "started on SKU '$sku'"
+done
+
 grep -q '^\$GBOS_TABLET_MODE_SERVICE$' "$ROOT/usb/hook.sh" || fail "service not in gbos.rc"
+sed -n '/^on boot$/,/^on property/p' "$ROOT/usb/hook.sh" | grep -q '^\$GBOS_TABLET_SWITCH_START$' || fail "tablet-switch not started on boot"
 grep -q '^\$GBOS_TABLET_MODE_START$' "$ROOT/usb/hook.sh" || fail "start not in gbos.rc"
 grep -q '^\$GBOS_ROTATION_OVERRIDE_PROP$' "$ROOT/usb/hook.sh" || fail "override prop not in gbos.rc"
 grep -q '^  gbos_tablet_mode_config$' "$ROOT/usb/hook.sh" || fail "gbos_tablet_mode_config not called"

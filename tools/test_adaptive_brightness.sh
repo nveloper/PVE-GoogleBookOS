@@ -138,6 +138,10 @@ grep -q 'disabled (ADAPTIVE_BRIGHTNESS=0)' "$T/log" || fail "no disabled log lin
 setup; GBOS_SENSOR_HAL_SELECTED=0
 gbos_enable_latitude7320_brightness
 [ "$GBOS_BRIGHTNESS_SELECTED" = 0 ] && [ ! -e "$OVL" ] && [ ! -e "$PORT0" ] || fail "staged without the sensor HAL"
+setup; GBOS_SENSOR_MACHINE="Surface Pro 5"   # has the sensor HAL, but the curve is not for its panel
+gbos_enable_latitude7320_brightness
+[ "$GBOS_BRIGHTNESS_SELECTED" = 0 ] && [ ! -e "$OVL" ] && [ ! -e "$PORT0" ] || fail "staged on a Surface Pro 5"
+GBOS_SENSOR_MACHINE="Latitude 7320"
 setup; rm "$T/gbos/display/gbos-latitude7320-brightness.apk"
 gbos_enable_latitude7320_brightness
 [ "$GBOS_BRIGHTNESS_SELECTED" = 0 ] && [ ! -e "$PORT0" ] || fail "staged without the APK"

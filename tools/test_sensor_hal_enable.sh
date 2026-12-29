@@ -167,4 +167,44 @@ grep -Fq "umount $T/sensor-overlay/merged" "$T/mounts"
 grep -Fq "umount $T/sensor-overlay" "$T/mounts"
 cmp "$T/expected-hals.conf" "$T/root/vendor/etc/sensors/hals.conf"
 
+# Surface Pro 5: its own copy of the library (usb/surface/), and the mounting correction.
+HAL=android.hardware.sensors@2.1-trogdor-subhal.so
+surface() { # SKU [SENSOR_ROTATION]
+  setup
+  mkdir -p "$T/gbos/surface"
+  printf 'surface library\n' > "$T/gbos/surface/$HAL"
+  printf 'Microsoft Corporation\n' > "$T/sys/class/dmi/id/sys_vendor"
+  printf 'Surface Pro\n' > "$T/sys/class/dmi/id/product_name"
+  printf 'Surface Pro\n' > "$T/sys/class/dmi/id/board_name"
+  printf '%s\n' "$1" > "$T/sys/class/dmi/id/product_sku"
+  SENSOR_ROTATION=${2:-}
+  gbos_enable_latitude7320_sensors
+}
+for sku in Surface_Pro_1796 Surface_Pro_1807; do
+  surface $sku
+  [ "$GBOS_SENSOR_HAL_SELECTED$GBOS_SENSOR_ROTATION_POLICY_SELECTED$GBOS_SENSOR_MACHINE" = "11Surface Pro 5" ]
+  cmp "$T/gbos/surface/$HAL" "$T/root/vendor/lib64/$HAL"
+  cmp "$T/gbos/display/gbos-latitude7320-rotation-policy.apk" "$T/root/vendor/overlay/gbos-latitude7320-rotation-policy.apk"
+  grep -Fqx "/vendor/lib64/$HAL" "$T/root/vendor/etc/sensors/hals.conf"
+  [ ! -e "$T/root/vendor/etc/sensors/gbos_sensor_rotation" ]
+  grep -Fq 'Surface Pro 5 Sensors HAL and auto-rotation resource overlay selected' "$T/log"
+done
+gbos_enable_latitude7320_sensors   # the hook runs again: same result
+[ "$GBOS_SENSOR_HAL_SELECTED$GBOS_SENSOR_MACHINE" = "1Surface Pro 5" ]
+for r in 90 180 270; do
+  surface Surface_Pro_1796 $r
+  [ "$(cat "$T/root/vendor/etc/sensors/gbos_sensor_rotation")" = $r ]
+done
+surface Surface_Pro_1796 45
+[ "$GBOS_SENSOR_HAL_SELECTED" = 1 ] && [ ! -e "$T/root/vendor/etc/sensors/gbos_sensor_rotation" ]
+grep -Fq 'SENSOR_ROTATION=45 unknown' "$T/log"
+for sku in Surface_Pro_4 Surface_Pro_6_1796_Consumer ''; do
+  surface "$sku"
+  [ "$GBOS_SENSOR_HAL_SELECTED$GBOS_SENSOR_MACHINE" = 0 ] && [ ! -e "$T/mounts" ]
+  cmp "$T/expected-hals.conf" "$T/root/vendor/etc/sensors/hals.conf"
+done
+# The library in the image: built from sensors/trogdor (it knows this machine), without the vendor's own code.
+grep -aq 'Surface_Pro_1796' "$ROOT/usb/surface/$HAL" || { echo "FAIL: usb/surface/$HAL does not know the Surface Pro 5"; exit 1; }
+[ -x "$ROOT/usb/surface/tablet-switch" ] || { echo "FAIL: usb/surface/tablet-switch missing"; exit 1; }
+
 echo "SENSOR_HAL_ENABLE_TEST_PASS"

@@ -1,7 +1,7 @@
 #!/system/bin/sh
-# Latitude 7320 Detachable: tablet mode helper. hook.sh starts it (service gbos_tablet_mode) after boot_completed,
-# only on that DMI identity.
-#   tablet_mode.sh LOG ROTATION KEYBOARD
+# Latitude 7320 Detachable and Surface Pro 5: tablet mode helper. hook.sh starts it (service gbos_tablet_mode) after
+# boot_completed, only on those DMI identities.
+#   tablet_mode.sh LOG ROTATION KEYBOARD [COVER]
 #     ROTATION=1: keep "cmd window fixed-to-user-rotation disabled" applied. Google's
 #       DisplayRotation$LaptopController.refreshConfig (services.jar) resets it to "default" (= fixed on a PC) on every
 #       device-state callback outside tablet state: at boot (a race with a one-shot command, lost on boot-9 2026-11-18)
@@ -12,6 +12,11 @@
 #     KEYBOARD=unbind: detach atkbd from its serio port in tablet mode instead, rebind on attach (that device then
 #       disappears; whatever else the EC reports through it, e.g. hardware buttons, goes with it).
 #     KEYBOARD=0: leave the keyboard alone.
+#     COVER (Surface Pro 5): the file in which surface/tablet-switch says how the keyboard cover is: detached, folded or
+#       attached. Only a cover that is folded back needs KEYBOARD=ime there: a detached one is gone for Android too, and
+#       another keyboard on the tablet should not bring up the on-screen one. ROTATION is 0 there: with the switch of
+#       tablet-switch right from the start, Google's own policy does it (rotate as a tablet, landscape as a laptop).
+#       Google's default for the auto-rotate setting is off, so it is turned on once per user; after that it is the user's.
 # Tablet state comes from SW_TABLET_MODE (intel_hid "Intel HID switches", enable_sw_tablet_mode=2 from hwdetect.sh).
 # Change detection: one "getevent -c 1" per switch device as a wake-up (getevent's stdout is block-buffered in a pipe,
 # so its event lines cannot be streamed), then the authoritative state from "getevent -qS"; a slow loop reconciles
@@ -21,6 +26,7 @@
 TM_OUT=${1:-/postinstall/gbos/logs/tablet-mode.txt}
 TM_ROTATION=${2:-0}
 TM_KEYBOARD=${3:-ime}
+TM_COVER=${4:-}
 TM_STATE=${GBOS_TABLET_STATE_DIR:-/data/local/tmp/gbos-tablet}
 TM_RUN=${GBOS_TABLET_RUN_DIR:-/dev/gbos-tablet}
 TM_INPUT_DEVICES=${GBOS_INPUT_DEVICES:-/proc/bus/input/devices}
@@ -52,10 +58,20 @@ tm_switch_devices() {
   ' "$TM_INPUT_DEVICES" 2>/dev/null
 }
 
-tm_tablet_device() { tm_switch_devices | awk '$2 ~ /tablet/ { print $1; exit }'; }
+# The Surface's cover has a switch of its own, which tablet-switch reads.
+tm_tablet_device() {
+  if [ -n "$TM_COVER" ]; then tm_switch_devices | awk '/"gbOS Tablet Mode Switch"$/ { print $1; exit }'; return; fi
+  tm_switch_devices | awk '$2 ~ /tablet/ { print $1; exit }'
+}
 
 # 1 (tablet), 0 (cover attached) or "unknown". getevent -qS prints "<device>: <hex switch bits>".
+# On the Surface Pro 5 the word in $TM_COVER, or "unknown".
 tm_tablet_state() {
+  if [ -n "$TM_COVER" ]; then
+    _word=$(cat "$TM_COVER" 2>/dev/null) || _word=
+    case "$_word" in detached|folded|attached) echo "$_word" ;; *) echo unknown ;; esac
+    return 0
+  fi
   _dev=${1:-$(tm_tablet_device)}
   [ -n "$_dev" ] || { echo unknown; return 0; }
   _bits=$(getevent -qS "$_dev" 2>/dev/null | sed -n 's/^.*:[[:space:]]*\([0-9a-fA-F]\{1,8\}\)[[:space:]]*$/\1/p' | tail -n 1)
@@ -79,6 +95,21 @@ tm_rotation_check() {
     tm_log "rotation: fixed-to-user-rotation was '$_mode' ($1); re-applied disabled, now '$(echo $(cmd window fixed-to-user-rotation 2>&1))'; user-rotation: $(echo $(cmd window user-rotation 2>&1))"
   else
     tm_log "rotation: ERROR: fixed-to-user-rotation was '$_mode' ($1) and cmd window fixed-to-user-rotation disabled failed"
+    return 1
+  fi
+}
+
+# Surface Pro 5: auto-rotate on, once per user ($TM_STATE is on the data partition).
+tm_autorotate_once() {
+  [ -n "$TM_COVER" ] || return 0
+  _user=$(cmd activity get-current-user 2>/dev/null)
+  case "$_user" in ''|*[!0-9]*) return 1 ;; esac
+  [ ! -e "$TM_STATE/autorotate_$_user" ] || return 0
+  if settings --user "$_user" put system accelerometer_rotation 1; then
+    : > "$TM_STATE/autorotate_$_user"
+    tm_log "rotation: auto-rotate turned on for user $_user (once)"
+  else
+    tm_log "rotation: ERROR: cannot turn on auto-rotate for user $_user"
     return 1
   fi
 }
@@ -148,8 +179,9 @@ tm_apply_mode() {
   _last=$(cat "$TM_RUN/mode" 2>/dev/null) || _last=
   [ "$_st" = "$_last" ] && return 1
   echo "$_st" > "$TM_RUN/mode"
-  tm_log "switch: SW_TABLET_MODE=$_st (was ${_last:-unset}, $1); device_state: $(tm_device_state)"
-  if [ "$_st" = 1 ]; then tm_keyboard_tablet; else tm_keyboard_laptop; fi
+  _what=SW_TABLET_MODE; [ -z "$TM_COVER" ] || _what=cover
+  tm_log "switch: $_what=$_st (was ${_last:-unset}, $1); device_state: $(tm_device_state)"
+  case "$_st" in 1|folded) tm_keyboard_tablet ;; *) tm_keyboard_laptop ;; esac
   return 0
 }
 
@@ -163,7 +195,7 @@ tm_after_event() {
 }
 
 tm_report() {
-  echo "Latitude 7320 tablet mode helper: $(date '+%Y-%m-%d %H:%M:%S %z') rotation=$TM_ROTATION keyboard=$TM_KEYBOARD"
+  echo "tablet mode helper: $(date '+%Y-%m-%d %H:%M:%S %z') rotation=$TM_ROTATION keyboard=$TM_KEYBOARD${TM_COVER:+ cover=$(cat "$TM_COVER" 2>&1)}"
   echo "== chassis_type=$(cat "$TM_SYS/class/dmi/id/chassis_type" 2>/dev/null) intel_hid enable_sw_tablet_mode=$(cat "$TM_SYS/module/intel_hid/parameters/enable_sw_tablet_mode" 2>/dev/null || echo '(intel_hid not loaded)')"
   echo "== switch devices (device kinds name)"; tm_switch_devices
   echo "== getevent -S (device: switch bits; SW_LID=1, SW_TABLET_MODE=2)"; getevent -qS 2>&1
@@ -171,6 +203,7 @@ tm_report() {
   echo "== settings"
   echo "show_ime_with_hard_keyboard=$(tm_ime_get)"
   echo "fixed-to-user-rotation=$(echo $(cmd window fixed-to-user-rotation 2>&1)) user-rotation=$(echo $(cmd window user-rotation 2>&1))"
+  echo "accelerometer_rotation=$(settings --user current get system accelerometer_rotation 2>&1)"
   echo "config.override_forced_orient=$(getprop config.override_forced_orient)"
   echo "== events"
 }
@@ -189,17 +222,18 @@ tm_main() {
   if [ -n "$TM_DEV" ]; then
     tm_apply_mode "start" || tm_log "switch: start state $(tm_tablet_state "$TM_DEV") on $TM_DEV"
   else
-    tm_log "switch: no SW_TABLET_MODE device (intel_hid switches missing: see hwdetect.txt); keyboard handling off"
+    tm_log "switch: no SW_TABLET_MODE device ($([ -n "$TM_COVER" ] && echo "see tablet-switch.txt" || echo "intel_hid switches missing: see hwdetect.txt")); keyboard handling off"
     tm_keyboard_laptop
   fi
   tm_rotation_check "start"
-  for _w in $(tm_switch_devices | awk '{ print $1 }'); do
+  tm_autorotate_once
+  for _w in $(if [ -n "$TM_COVER" ]; then echo "$TM_DEV"; else tm_switch_devices | awk '{ print $1 }'; fi); do
     tm_watch "$_w" &
   done
   # Fast at first (LaptopController's boot-time reset arrived 1.4 s after boot_completed on boot-9), then slow.
   _i=0
   while true; do
-    if [ "$_i" -lt "$TM_FAST_POLLS" ]; then sleep 2; _i=$((_i + 1)); else sleep "$TM_POLL"; fi
+    if [ "$_i" -lt "$TM_FAST_POLLS" ]; then sleep 2; _i=$((_i + 1)); tm_autorotate_once; else sleep "$TM_POLL"; fi
     [ -n "$TM_DEV" ] && tm_apply_mode "poll"
     tm_rotation_check "poll"
   done

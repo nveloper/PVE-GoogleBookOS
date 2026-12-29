@@ -201,13 +201,12 @@ gbos_sensor_ueventd() {
   log "hook: IIO accel/gyro sampling-frequency ueventd rules installed"
 }
 
+# Latitude 7320 and Surface Pro 5 (gbos_sensor_machine in sensor_vendor_overlay.sh).
 gbos_enable_latitude7320_sensors() {
   GBOS_SENSOR_HAL_SELECTED=0
   GBOS_SENSOR_ROTATION_POLICY_SELECTED=0
+  GBOS_SENSOR_MACHINE=
   _sensor_root=${NEWROOT:-/new}
-  _sensor_sysfs=${SYSFS:-/sys}
-  _sensor_hal_name=android.hardware.sensors@2.1-trogdor-subhal.so
-  _sensor_hal_path=/vendor/lib64/$_sensor_hal_name
   # Signed static RRO (config_supportAutoRotation=true) from usb/display/, built by tools/build_rotation_policy_overlay.sh.
   # A stick's older gbos/sensors/ copy is the unsigned aapt2 build Android never registered and is not used.
   _sensor_policy_name=gbos-latitude7320-rotation-policy.apk
@@ -215,76 +214,86 @@ gbos_enable_latitude7320_sensors() {
   _sensor_policy_target=$_sensor_root/vendor/overlay/$_sensor_policy_name
   _sensor_vendor=$_sensor_root/vendor
   _sensor_hals=$_sensor_vendor/etc/sensors/hals.conf
-  _sensor_source=$G/sensors/$_sensor_hal_name
 
   if [ "${SENSOR_HAL:-0}" != 1 ]; then
-    log "hook: experimental Latitude 7320 Sensors HAL disabled (SENSOR_HAL=0)"
+    log "hook: experimental Sensors HAL disabled (SENSOR_HAL=0)"
     return 0
   fi
-  if [ "$(cat "$_sensor_sysfs/class/dmi/id/sys_vendor" 2>/dev/null)" != "Dell Inc." ] ||
-     [ "$(cat "$_sensor_sysfs/class/dmi/id/product_name" 2>/dev/null)" != "Latitude 7320 Detachable" ] ||
-     [ "$(cat "$_sensor_sysfs/class/dmi/id/board_name" 2>/dev/null)" != "0TNW0H" ]; then
-    log "hook: experimental Sensors HAL not selected (DMI is not Latitude 7320 Detachable / 0TNW0H)"
+  if [ ! -f "$G/sensor_vendor_overlay.sh" ]; then
+    log "hook: experimental Sensors HAL unavailable (missing vendor overlay helper)"
     return 0
   fi
+  . "$G/sensor_vendor_overlay.sh"
+  if ! gbos_sensor_machine; then
+    log "hook: experimental Sensors HAL not selected (DMI is not Latitude 7320 Detachable / 0TNW0H or Surface Pro 1796 / 1807)"
+    return 0
+  fi
+  _sensor_hal_path=/vendor/lib64/$_sensor_hal_name
   if [ ! -s "$_sensor_source" ]; then
-    log "hook: experimental Latitude 7320 Sensors HAL unavailable (missing $_sensor_source)"
+    log "hook: experimental $_sensor_machine Sensors HAL unavailable (missing $_sensor_source)"
     return 0
   fi
   if [ ! -s "$_sensor_policy_source" ]; then
-    log "hook: experimental Latitude 7320 Sensors HAL not selected (missing display policy overlay $_sensor_policy_source)"
+    log "hook: experimental $_sensor_machine Sensors HAL not selected (missing display policy overlay $_sensor_policy_source)"
     return 0
   fi
   if [ ! -d "$_sensor_vendor/lib64" ] || [ ! -f "$_sensor_hals" ] ||
      ! grep -Fq '/vendor/lib64/android.hardware.sensors@2.1-Desktop-IIO-Subhal.so' "$_sensor_hals"; then
-    log "hook: experimental Latitude 7320 Sensors HAL not selected (unexpected vendor HAL layout)"
-    return 0
-  fi
-  if [ ! -f "$G/sensor_vendor_overlay.sh" ]; then
-    log "hook: experimental Latitude 7320 Sensors HAL unavailable (missing vendor overlay helper)"
+    log "hook: experimental $_sensor_machine Sensors HAL not selected (unexpected vendor HAL layout)"
     return 0
   fi
   if grep -Fqx "$_sensor_hal_path" "$_sensor_hals"; then
     if [ -s "$_sensor_vendor/lib64/$_sensor_hal_name" ] && [ -s "$_sensor_policy_target" ]; then
       GBOS_SENSOR_HAL_SELECTED=1
       GBOS_SENSOR_ROTATION_POLICY_SELECTED=1
-      log "hook: experimental Latitude 7320 Sensors HAL and rotation policy already selected"
+      GBOS_SENSOR_MACHINE=$_sensor_machine
+      log "hook: experimental $_sensor_machine Sensors HAL and rotation policy already selected"
       return 0
     fi
-    log "hook: experimental Latitude 7320 Sensors HAL config exists without its library or rotation policy"
+    log "hook: experimental $_sensor_machine Sensors HAL config exists without its library or rotation policy"
     return 1
   fi
 
-  . "$G/sensor_vendor_overlay.sh"
   if ! gbos_prepare_sensor_vendor_overlay; then
     return 1
   fi
   if ! cp "$_sensor_source" "$_sensor_vendor/lib64/$_sensor_hal_name" ||
      ! chmod 0644 "$_sensor_vendor/lib64/$_sensor_hal_name"; then
-    log "hook: experimental Latitude 7320 Sensors HAL not selected (cannot stage library)"
+    log "hook: experimental $_sensor_machine Sensors HAL not selected (cannot stage library)"
     return 1
   fi
   if ! mkdir -p "$_sensor_vendor/overlay" ||
      ! cp "$_sensor_policy_source" "$_sensor_policy_target" ||
      ! chmod 0644 "$_sensor_policy_target"; then
     rm -f "$_sensor_vendor/lib64/$_sensor_hal_name" "$_sensor_policy_target"
-    log "hook: experimental Latitude 7320 Sensors HAL not selected (cannot stage display policy overlay)"
+    log "hook: experimental $_sensor_machine Sensors HAL not selected (cannot stage display policy overlay)"
     return 1
   fi
   if [ -n "$(tail -c 1 "$_sensor_hals" 2>/dev/null)" ] &&
      ! printf '\n' >> "$_sensor_hals"; then
     rm -f "$_sensor_vendor/lib64/$_sensor_hal_name" "$_sensor_policy_target"
-    log "hook: experimental Latitude 7320 Sensors HAL library staged but not selected (cannot update hals.conf)"
+    log "hook: experimental $_sensor_machine Sensors HAL library staged but not selected (cannot update hals.conf)"
     return 1
   fi
   if ! printf '%s\n' "$_sensor_hal_path" >> "$_sensor_hals"; then
     rm -f "$_sensor_vendor/lib64/$_sensor_hal_name" "$_sensor_policy_target"
-    log "hook: experimental Latitude 7320 Sensors HAL library staged but not selected (cannot update hals.conf)"
+    log "hook: experimental $_sensor_machine Sensors HAL library staged but not selected (cannot update hals.conf)"
     return 1
   fi
   GBOS_SENSOR_HAL_SELECTED=1
   GBOS_SENSOR_ROTATION_POLICY_SELECTED=1
-  log "hook: experimental Latitude 7320 Sensors HAL and auto-rotation resource overlay selected; range and axis mapping remain provisional"
+  GBOS_SENSOR_MACHINE=$_sensor_machine
+  case "${SENSOR_ROTATION:-0}" in
+    0) ;;
+    90|180|270)
+      if echo "$SENSOR_ROTATION" > "$_sensor_vendor/etc/sensors/gbos_sensor_rotation"; then
+        log "hook: motion sensors turned by $SENSOR_ROTATION degrees (SENSOR_ROTATION)"
+      else
+        log "hook: SENSOR_ROTATION=$SENSOR_ROTATION NOT applied (cannot write $_sensor_vendor/etc/sensors/gbos_sensor_rotation)"
+      fi ;;
+    *) log "hook: SENSOR_ROTATION=$SENSOR_ROTATION unknown, ignored (0, 90, 180, 270)" ;;
+  esac
+  log "hook: experimental $_sensor_machine Sensors HAL and auto-rotation resource overlay selected; range and axis mapping remain provisional"
 }
 gbos_enable_latitude7320_sensors
 
@@ -308,6 +317,7 @@ gbos_enable_latitude7320_brightness() {
     return 0
   fi
   [ "${GBOS_SENSOR_HAL_SELECTED:-0}" = 1 ] || return 0   # not a Latitude 7320, or no light sensor: nothing to do
+  [ "${GBOS_SENSOR_MACHINE:-}" != "Surface Pro 5" ] || return 0   # the curve is for the Latitude's panel
   if [ ! -s "$_br_apk_src" ] || [ ! -s "$_br_ddc_src" ]; then
     log "hook: Latitude 7320 adaptive brightness unavailable (missing $_br_apk_src or $_br_ddc_src)"
     return 0
@@ -736,15 +746,22 @@ done
 # fixed-to-user-rotation disabled through Google's LaptopController resets. TABLET_MODE=0 turns the helper off.
 # ROTATION_OVERRIDE=1 additionally sets config.override_forced_orient (read only by DisplayRotation.configure in
 # services.jar: "default" then stops meaning fixed on a PC, for every display, external monitors included).
+# Surface Pro 5: the same helper, plus surface/tablet-switch (tabletsw/tablet-switch.c, log logs/boot-N/tablet-switch.txt), which
+# makes the tablet mode switch that this machine lacks. It starts before Android, so that Google's policy (rotate as a tablet,
+# landscape as a laptop) is right from the start and does not have to be overridden; ROTATION_ALWAYS=1 rotates as a laptop too.
 gbos_tablet_mode_config() {
   GBOS_TABLET_MODE_START=
+  GBOS_TABLET_SWITCH_START=
   GBOS_TABLET_MODE_SERVICE=
   GBOS_ROTATION_OVERRIDE_PROP=
   _tm_sys=${SYSFS:-/sys}
-  if [ "$(cat "$_tm_sys/class/dmi/id/sys_vendor" 2>/dev/null)" != "Dell Inc." ] ||
-     [ "$(cat "$_tm_sys/class/dmi/id/product_name" 2>/dev/null)" != "Latitude 7320 Detachable" ]; then
-    return 0
-  fi
+  _tm_surface=0
+  case "$(cat "$_tm_sys/class/dmi/id/sys_vendor" 2>/dev/null)" in
+    "Dell Inc.") [ "$(cat "$_tm_sys/class/dmi/id/product_name" 2>/dev/null)" = "Latitude 7320 Detachable" ] || return 0 ;;
+    "Microsoft Corporation") grep -qxE 'Surface_Pro_(1796|1807)' "$_tm_sys/class/dmi/id/product_sku" 2>/dev/null || return 0
+      _tm_surface=1 ;;
+    *) return 0 ;;
+  esac
   if [ "${TABLET_MODE:-1}" = 0 ]; then
     log "hook: tablet mode helper disabled (TABLET_MODE=0)"
     return 0
@@ -757,18 +774,42 @@ gbos_tablet_mode_config() {
     ime|unbind|0) _tm_kbd=${TABLET_KEYBOARD:-ime} ;;
     *) log "hook: TABLET_KEYBOARD=$TABLET_KEYBOARD unknown, using ime"; _tm_kbd=ime ;;
   esac
+  if [ $_tm_surface = 1 ] && [ ! -x "$G/surface/tablet-switch" ]; then
+    log "hook: tablet mode helper not started ($G/surface/tablet-switch missing)"
+    return 0
+  fi
   _tm_rot=0
-  [ "${GBOS_SENSOR_ROTATION_POLICY_SELECTED:-0}" = 1 ] && _tm_rot=1
+  if [ "${GBOS_SENSOR_ROTATION_POLICY_SELECTED:-0}" = 1 ]; then
+    [ $_tm_surface = 1 ] && [ "${ROTATION_ALWAYS:-0}" != 1 ] || _tm_rot=1
+  fi
   if [ "$_tm_rot" = 1 ] && [ "${ROTATION_OVERRIDE:-0}" = 1 ]; then
     GBOS_ROTATION_OVERRIDE_PROP="    setprop config.override_forced_orient true"
   fi
   GBOS_TABLET_MODE_START="    start gbos_tablet_mode"
-  GBOS_TABLET_MODE_SERVICE="service gbos_tablet_mode /system/bin/sh /postinstall/gbos/tablet_mode.sh /postinstall/gbos/logs/boot-$N/tablet-mode.txt $_tm_rot $_tm_kbd
+  GBOS_TABLET_MODE_SERVICE="service gbos_tablet_mode /system/bin/sh /postinstall/gbos/tablet_mode.sh /postinstall/gbos/logs/boot-$N/tablet-mode.txt $_tm_rot $_tm_kbd$([ $_tm_surface = 0 ] || echo " /dev/gbos-tablet/cover")
     user root
     group root input
     seclabel u:r:shell:s0
     oneshot
     disabled"
+  if [ $_tm_surface = 1 ]; then
+    GBOS_TABLET_SWITCH_START="    start gbos_tablet_switch"
+    GBOS_TABLET_MODE_SERVICE="$GBOS_TABLET_MODE_SERVICE
+service gbos_tablet_switch /system/bin/sh -c \"mkdir -p /dev/gbos-tablet; exec /postinstall/gbos/surface/tablet-switch /dev/gbos-tablet/cover >> /postinstall/gbos/logs/boot-$N/tablet-switch.txt 2>&1\"
+    user root
+    group root input uhid
+    seclabel u:r:shell:s0
+    disabled"
+    # /vendor is writable (an overlay in RAM) when the sensor driver above was selected. Written in place: the file keeps its label.
+    _tm_excluded=${NEWROOT:-/new}/vendor/etc/excluded-input-devices.xml
+    if [ "${GBOS_SENSOR_HAL_SELECTED:-0}" = 1 ] && [ "$(grep -c '^</devices>' "$_tm_excluded" 2>/dev/null)" = 1 ] &&
+       _tm_xml=$(sed 's|^</devices>|    <device name="Microsoft Surface Type Cover Tablet Mode Switch"/>\n&|' "$_tm_excluded") &&
+       printf '%s\n' "$_tm_xml" > "$_tm_excluded"; then
+      log "hook: Android ignores the Type Cover's own tablet switch"
+    else
+      log "hook: the Type Cover's own tablet switch is NOT hidden from Android (tablet-switch still takes its events)"
+    fi
+  fi
   log "hook: tablet mode helper queued (rotation=$_tm_rot keyboard=$_tm_kbd override_forced_orient=${ROTATION_OVERRIDE:-0})"
 }
 
@@ -1164,6 +1205,7 @@ $IDCRC
 $GBOS_VENUS_PROPS
 on boot
 $GBOS_VM_INPUT_START
+$GBOS_TABLET_SWITCH_START
     setprop persist.zygote.zygote_next.start_on_boot false
     start gbos_nativezygote
 on property:sys.boot_completed=1
