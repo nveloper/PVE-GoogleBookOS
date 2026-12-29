@@ -5,6 +5,7 @@
 #include "hid_iio_support.h"
 #include "iio_utils.h"
 
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
@@ -19,9 +20,13 @@ using android::hardware::sensors::V2_1::subhal::implementation::decode_scan_valu
 using android::hardware::sensors::V2_1::subhal::implementation::enable_sensor;
 using android::hardware::sensors::V2_1::subhal::implementation::convertIioTimestampToBoottime;
 using android::hardware::sensors::V2_1::subhal::implementation::isHidMotionSensor;
+using android::hardware::sensors::V2_1::subhal::implementation::hidProfileFrequency;
 using android::hardware::sensors::V2_1::subhal::implementation::isLatitude7320Dmi;
+using android::hardware::sensors::V2_1::subhal::implementation::isSurfacePro5Dmi;
+using android::hardware::sensors::V2_1::subhal::implementation::ProvisionalAxisMapping;
+using android::hardware::sensors::V2_1::subhal::implementation::readSensorRotation;
 using android::hardware::sensors::V2_1::subhal::implementation::load_iio_devices;
-using android::hardware::sensors::V2_1::subhal::implementation::latitude7320ProvisionalAxisMapping;
+using android::hardware::sensors::V2_1::subhal::implementation::hidProfileAxisMapping;
 using android::hardware::sensors::V2_1::subhal::implementation::parse_scan_type;
 using android::hardware::sensors::V2_1::subhal::implementation::scale_iio_value;
 using android::hardware::sensors::V2_1::subhal::implementation::scan_elements;
@@ -44,16 +49,46 @@ int main() {
     assert(isLatitude7320Dmi("Dell Inc.", "Latitude 7320 Detachable", "0TNW0H"));
     assert(!isLatitude7320Dmi("Dell Inc.", "Latitude 7320", "0TNW0H"));
     assert(!isLatitude7320Dmi("Dell Inc.", "Latitude 7320 Detachable", "OTHER"));
-    const auto provisionalMapping = latitude7320ProvisionalAxisMapping();
+    assert(isSurfacePro5Dmi("Microsoft Corporation", "Surface_Pro_1796"));
+    assert(isSurfacePro5Dmi("Microsoft Corporation", "Surface_Pro_1807"));
+    assert(!isSurfacePro5Dmi("Microsoft Corporation", "Surface_Pro_6_1796_Consumer"));
+    assert(!isSurfacePro5Dmi("Dell Inc.", "Surface_Pro_1796"));
+    // A sensor mounted turned against the screen: held normally, Android must see +1 g on y.
+    // HID reports -1 g on the axis that faces up; with the picture wrongly turned 90 degrees
+    // clockwise that axis is x, at 180 -y, at 270 -x.
+    const auto apply = [](const ProvisionalAxisMapping& m, const std::array<double, 3>& raw) {
+        return std::array<double, 3>{(m.xNegate ? -1 : 1) * raw[m.xMap],
+                                     (m.yNegate ? -1 : 1) * raw[m.yMap],
+                                     (m.zNegate ? -1 : 1) * raw[m.zMap]};
+    };
+    const std::array<double, 3> upright = {0, 1, 0.25};
+    const std::pair<int, std::array<double, 3>> mounted[] = {
+            {0, {0, -1, -0.25}}, {90, {-1, 0, -0.25}}, {180, {0, 1, -0.25}},
+            {270, {1, 0, -0.25}}, {45, {0, -1, -0.25}}};
+    for (const auto& [rotation, raw] : mounted) {
+        assert(apply(hidProfileAxisMapping("accel_3d", rotation), raw) == upright);
+        // The gyroscope turns with it: a turn about the axis that faces up stays one about y.
+        const std::array<double, 3> spin = {-raw[0], -raw[1], -raw[2]};
+        assert(apply(hidProfileAxisMapping("gyro_3d", rotation), spin) == upright);
+        // Turned, never mirrored: the handedness stays (all three axes negated flips it once).
+        for (const auto& [name, handedness] : {std::pair{"accel_3d", -1.0}, {"gyro_3d", 1.0}}) {
+            const auto m = hidProfileAxisMapping(name, rotation);
+            const auto x = apply(m, {1, 0, 0}), y = apply(m, {0, 1, 0}), z = apply(m, {0, 0, 1});
+            assert((x[0] * y[1] - x[1] * y[0]) * z[2] == handedness);
+        }
+    }
+    assert(hidProfileFrequency(0) == 10 && hidProfileFrequency(1) == 10);
+    assert(hidProfileFrequency(10) == 10 && hidProfileFrequency(50) == 50);
+    const auto provisionalMapping = hidProfileAxisMapping();
     assert(provisionalMapping.xMap == 0 && provisionalMapping.yMap == 1 &&
            provisionalMapping.zMap == 2);
     assert(provisionalMapping.xNegate && provisionalMapping.yNegate &&
            provisionalMapping.zNegate);
     // Gyroscope: same axes as the accelerometer, no gravity sign convention to undo.
-    const auto gyroMapping = latitude7320ProvisionalAxisMapping("gyro_3d");
+    const auto gyroMapping = hidProfileAxisMapping("gyro_3d");
     assert(gyroMapping.xMap == 0 && gyroMapping.yMap == 1 && gyroMapping.zMap == 2);
     assert(!gyroMapping.xNegate && !gyroMapping.yNegate && !gyroMapping.zNegate);
-    assert(latitude7320ProvisionalAxisMapping("accel_3d").xNegate);
+    assert(hidProfileAxisMapping("accel_3d").xNegate);
     assert(std::string(hidSamplingFrequencyAttribute("gyro_3d")) == "in_anglvel_sampling_frequency");
     assert(std::string(hidSamplingFrequencyAttribute("accel_3d")) == "in_accel_sampling_frequency");
     // Light: lux = (raw + offset) * scale, clamped at 0; reports past both 1 lux and 2%.
@@ -183,10 +218,26 @@ int main() {
                             }, true) == 0);
     assert(profiled.size() == 1);
     assert(profiled[0].name == "accel_3d");
-    assert(profiled[0].provisional_latitude7320_profile);
+    assert(profiled[0].hid_profile);
     assert(profiled[0].resolution == 1.0f && profiled[0].max_range == 2000000);
     assert(profiled[0].sampling_freq_avl.size() == 1 &&
            profiled[0].sampling_freq_avl[0] == 10.0);
+    // A sensor hub that has not been given a rate yet reads 0.
+    std::ofstream(profileAccel / "in_accel_sampling_frequency") << "0.000000\n";
+    std::vector<iio_device_data> rateless;
+    assert(load_iio_devices(profileRoot.string(), &rateless,
+                            [](iio_device_data* sensor) {
+                                return isHidMotionSensor(sensor->name);
+                            }, true) == 0);
+    assert(rateless.size() == 1 && rateless[0].sampling_freq_avl.size() == 1 &&
+           rateless[0].sampling_freq_avl[0] == 10.0);
+    const auto rotationFile = (root / "rotation").string();
+    assert(readSensorRotation(rotationFile) == 0);
+    for (const auto& [text, rotation] : {std::pair{"90\n", 90}, {"180\n", 180}, {"270\n", 270},
+                                         {"0\n", 0}, {"45\n", 0}, {"\n", 0}}) {
+        std::ofstream(rotationFile) << text;
+        assert(readSensorRotation(rotationFile) == rotation);
+    }
     std::vector<iio_device_data> unprofiled;
     assert(load_iio_devices(profileRoot.string(), &unprofiled,
                             [](iio_device_data* sensor) {
@@ -229,7 +280,7 @@ int main() {
                             [](iio_device_data* sensor) { return isHidMotionSensor(sensor->name); },
                             true) == 0);
     assert(gyros.size() == 1 && gyros[0].name == "gyro_3d");
-    assert(gyros[0].provisional_latitude7320_profile);
+    assert(gyros[0].hid_profile);
     assert(gyros[0].sampling_freq_avl.size() == 1 && gyros[0].sampling_freq_avl[0] == 10.0);
     const double gyroFullScale = gyros[0].max_range * static_cast<double>(gyros[0].scale);
     assert(gyroFullScale > kProvisionalGyroFullScaleRadPerSec * 0.999 &&

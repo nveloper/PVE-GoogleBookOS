@@ -240,20 +240,38 @@ bool isLatitude7320Dmi(const std::string& sys_vendor, const std::string& product
            board_name == "0TNW0H";
 }
 
-bool isLatitude7320System() {
+/* The product name of the Surface Pro 5 (2017) is only "Surface Pro"; the SKU tells it apart. */
+bool isSurfacePro5Dmi(const std::string& sys_vendor, const std::string& product_sku) {
+    return sys_vendor == "Microsoft Corporation" &&
+           (product_sku == "Surface_Pro_1796" || product_sku == "Surface_Pro_1807");
+}
+
+bool hasHidProfile() {
     std::string sys_vendor;
     std::string product_name;
     std::string board_name;
-    if (sysfs_read_str("/sys/class/dmi/id/sys_vendor", &sys_vendor) ||
-        sysfs_read_str("/sys/class/dmi/id/product_name", &product_name) ||
-        sysfs_read_str("/sys/class/dmi/id/board_name", &board_name)) {
-        return false;
+    std::string product_sku;
+    if (sysfs_read_str("/sys/class/dmi/id/sys_vendor", &sys_vendor)) return false;
+    if (sysfs_read_str("/sys/class/dmi/id/product_sku", &product_sku) == 0 &&
+        isSurfacePro5Dmi(sys_vendor, product_sku)) {
+        return true;
     }
-    return isLatitude7320Dmi(sys_vendor, product_name, board_name);
+    return sysfs_read_str("/sys/class/dmi/id/product_name", &product_name) == 0 &&
+           sysfs_read_str("/sys/class/dmi/id/board_name", &board_name) == 0 &&
+           isLatitude7320Dmi(sys_vendor, product_name, board_name);
 }
 
-bool applyProvisionalLatitude7320Range(iio_device_data* sensor) {
-    if (!sensor || !sensor->provisional_latitude7320_profile) return false;
+int readSensorRotation(const std::string& filename) {
+    std::string value;
+    if (sysfs_read_str(filename, &value)) return 0;
+    if (value == "90") return 90;
+    if (value == "180") return 180;
+    if (value == "270") return 270;
+    return 0;
+}
+
+bool applyHidProfileRange(iio_device_data* sensor) {
+    if (!sensor || !sensor->hid_profile) return false;
     if (sensor->name == "accel_3d") {
         sensor->resolution = 1.0f;
         sensor->max_range = 2000000;
@@ -365,7 +383,7 @@ static int get_sensor_scale(const std::string& device_dir, float* scale) {
 }
 
 int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data,
-                     DeviceFilterFunction filter, bool latitude7320_profile) {
+                     DeviceFilterFunction filter, bool hid_profile) {
     DirPtr dp(nullptr, closedir);
     const struct dirent* ent;
     int err;
@@ -392,8 +410,8 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
 
         if (!filter(&iio_dev_data)) continue;
 
-        iio_dev_data.provisional_latitude7320_profile =
-                latitude7320_profile && isHidMotionSensor(iio_dev_data.name);
+        iio_dev_data.hid_profile =
+                hid_profile && isHidMotionSensor(iio_dev_data.name);
         ALOGI("found sensor %s at path %s", iio_dev_data.name.c_str(), path_device.c_str());
         err = get_sampling_frequency_available(iio_dev_data.sysfspath,
                                                &iio_dev_data.sampling_freq_avl);
@@ -403,17 +421,17 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
             continue;
         }
 
-        if (iio_dev_data.provisional_latitude7320_profile) {
+        if (iio_dev_data.hid_profile) {
             float current_frequency = 0.0f;
             err = sysfs_read_float(iio_dev_data.sysfspath + "/" +
                                            hidSamplingFrequencyAttribute(iio_dev_data.name),
                                    &current_frequency);
-            if (err || !std::isfinite(current_frequency) || current_frequency <= 0.0f) {
-                ALOGE("No valid current sampling frequency for provisional Latitude 7320 "
-                      "sensor %s", path_device.c_str());
+            if (err || !std::isfinite(current_frequency) || current_frequency < 0.0f) {
+                ALOGE("No valid current sampling frequency for HID sensor %s",
+                      path_device.c_str());
                 continue;
             }
-            iio_dev_data.sampling_freq_avl.assign(1, current_frequency);
+            iio_dev_data.sampling_freq_avl.assign(1, hidProfileFrequency(current_frequency));
         }
         std::sort(iio_dev_data.sampling_freq_avl.begin(), iio_dev_data.sampling_freq_avl.end());
         err = get_sensor_scale(iio_dev_data.sysfspath, &iio_dev_data.scale);
@@ -441,8 +459,8 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
                                &iio_dev_data.max_range);
         if (err || !std::isfinite(iio_dev_data.resolution) ||
             iio_dev_data.resolution <= 0.0f || iio_dev_data.max_range <= 0) {
-            if (err == -ENOENT && applyProvisionalLatitude7320Range(&iio_dev_data)) {
-                ALOGW("Using provisional Latitude 7320 %s range (%s); configured full-scale "
+            if (err == -ENOENT && applyHidProfileRange(&iio_dev_data)) {
+                ALOGW("Using provisional %s range (%s); configured full-scale "
                       "is unverified", iio_dev_data.name.c_str(),
                       iio_dev_data.name == "gyro_3d" ? "2000 deg/s" : "2 g");
                 err = 0;

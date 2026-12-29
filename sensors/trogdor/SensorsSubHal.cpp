@@ -50,6 +50,7 @@ static const char* gSensorConfigLocationList[] = {"/odm/etc/sensors/", "/vendor/
 static const int gSensorConfigLocationListSize =
         (sizeof(gSensorConfigLocationList) / sizeof(gSensorConfigLocationList[0]));
 
+#define SENSOR_ROTATION_FILE "/vendor/etc/sensors/gbos_sensor_rotation"
 #define MODULE_NAME "android.hardware.sensors@2.1-trogdor-subhal"
 
 static std::optional<std::vector<Sensor>> readSensorsConfigFromXml() {
@@ -122,9 +123,10 @@ SensorsSubHal::SensorsSubHal() : mCallback(nullptr), mNextHandle(1) {
     int err;
     std::vector<iio_device_data> iio_devices;
     const auto sensors_config_list = readSensorsConfigFromXml();
-    const bool latitude7320_profile = isLatitude7320System();
+    const bool hid_profile = hasHidProfile();
+    const int rotation = hid_profile ? readSensorRotation(SENSOR_ROTATION_FILE) : 0;
     err = load_iio_devices(DEFAULT_IIO_DIR, &iio_devices, isSensorSupported,
-                           latitude7320_profile);
+                           hid_profile);
     if (err == 0) {
         for (auto& iio_device : iio_devices) {
             std::optional<std::vector<Configuration>> sensor_configuration = std::nullopt;
@@ -132,15 +134,16 @@ SensorsSubHal::SensorsSubHal() : mCallback(nullptr), mNextHandle(1) {
                 sensor_configuration = getSensorConfiguration(
                         *sensors_config_list, iio_device.name, iio_device.type);
             if (isHidMotionSensor(iio_device.name) &&
-                !iio_device.provisional_latitude7320_profile &&
+                !iio_device.hid_profile &&
                 !hasHidOrientation(sensor_configuration)) {
                 ALOGE("No valid device-relative orientation for HID sensor %s",
                       iio_device.name.c_str());
                 continue;
             }
-            if (iio_device.provisional_latitude7320_profile) {
-                ALOGW("Using uncalibrated Latitude 7320 axis mapping for %s",
-                      iio_device.name.c_str());
+            if (iio_device.hid_profile) {
+                iio_device.rotation = rotation;
+                ALOGW("Using uncalibrated axis mapping for %s (rotation %d)",
+                      iio_device.name.c_str(), rotation);
             }
             err = scan_elements(iio_device.sysfspath, &iio_device);
             if (err == 0) {
@@ -164,7 +167,7 @@ SensorsSubHal::SensorsSubHal() : mCallback(nullptr), mNextHandle(1) {
     } else {
         ALOGE("SensorsSubHal: load_iio_devices returned error %d", err);
     }
-    if (latitude7320_profile) {
+    if (hid_profile) {
         light_sensor_data light;
         if (find_light_sensor(DEFAULT_IIO_DIR, &light) == 0) {
             const int32_t handle = mNextHandle++;

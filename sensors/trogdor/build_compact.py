@@ -91,7 +91,7 @@ def main():
             )
             objects.append(str(obj))
         subprocess.run(
-            [clang, *target_flags, "-shared", "-nostdlib++", "-Wl,--no-undefined",
+            [clang, *target_flags, "-shared", "-s", "-nostdlib++", "-Wl,--no-undefined",
              "-o", str(args.output.resolve()), *objects, *map(str, libraries), "-llog"],
             check=True,
         )

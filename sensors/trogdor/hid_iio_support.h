@@ -24,14 +24,32 @@ inline bool isHidMotionSensor(std::string_view name) {
 }
 
 /*
- * Latitude 7320 axis mappings. The accelerometer's was derived from Windows pose captures and
- * confirmed by auto-rotation: HID (like Windows) reports gravity with the opposite sign to
- * Android (-1 g on the axis facing up) on the same axes, so all three are negated. Angular
- * velocity has no such sign convention difference, so the gyroscope keeps the axes unchanged.
+ * Axis mappings of the machines with a profile (Latitude 7320, Surface Pro 5). Derived from
+ * Windows pose captures of the Latitude and confirmed there by auto-rotation: HID (like Windows)
+ * reports gravity with the opposite sign to Android (-1 g on the axis facing up) on the same axes,
+ * so all three are negated. Angular velocity has no such sign convention difference, so the
+ * gyroscope keeps the axes unchanged.
+ * rotation corrects a sensor that is mounted turned against the screen (SENSOR_ROTATION in
+ * gbos.cfg): how many degrees clockwise the picture is wrongly turned; other values mean 0.
  */
-inline ProvisionalAxisMapping latitude7320ProvisionalAxisMapping(std::string_view name = "accel_3d") {
-    if (name == "gyro_3d") return {0, 1, 2, false, false, false};
-    return {0, 1, 2, true, true, true};
+inline ProvisionalAxisMapping hidProfileAxisMapping(std::string_view name = "accel_3d",
+                                                    int rotation = 0) {
+    const bool negate = name != "gyro_3d";
+    switch (rotation) {
+        case 90: return {1, 0, 2, !negate, negate, negate};
+        case 180: return {0, 1, 2, !negate, !negate, negate};
+        case 270: return {1, 0, 2, negate, !negate, negate};
+        default: return {0, 1, 2, negate, negate, negate};
+    }
+}
+
+/*
+ * The rate used on machines with a profile, whose sensors list none: the one the sensor hub is set
+ * to, but at least the 10 Hz that auto-rotation is known to work with (the Latitude's own setting).
+ * 0 means that the hub has not been given a rate yet.
+ */
+inline double hidProfileFrequency(double current) {
+    return current > 10.0 ? current : 10.0;
 }
 
 inline const char* hidSamplingFrequencyAttribute(std::string_view name) {

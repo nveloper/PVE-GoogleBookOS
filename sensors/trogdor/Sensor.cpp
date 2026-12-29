@@ -109,7 +109,7 @@ Result HWSensorBase::batch(int64_t samplingPeriodNs) {
     if (mSamplingPeriodNs != samplingPeriodNs) {
         if (mIsEnabled) {
             double sampling_frequency = 1e9 / static_cast<double>(samplingPeriodNs);
-            if (!mIioData.provisional_latitude7320_profile) {
+            if (!mIioData.hid_profile) {
                 if (sampling_frequency < 20.0) {
                     sampling_frequency = 20.0;
                 }
@@ -155,14 +155,14 @@ Result HWSensorBase::activate(bool enable) {
                 return Result::INVALID_OPERATION;
             }
             double sampling_frequency = 25.0;
-            if (mIioData.provisional_latitude7320_profile &&
+            if (mIioData.hid_profile &&
                 !mIioData.sampling_freq_avl.empty()) {
                 sampling_frequency = mIioData.sampling_freq_avl.front();
             }
             if (mSamplingPeriodNs > 0) {
                 sampling_frequency = 1e9 / static_cast<double>(mSamplingPeriodNs.load());
             }
-            if (!mIioData.provisional_latitude7320_profile) {
+            if (!mIioData.hid_profile) {
                 if (sampling_frequency < 20.0) {
                     sampling_frequency = 20.0;
                 }
@@ -588,8 +588,8 @@ HWSensorBase::HWSensorBase(int32_t sensorHandle, ISensorsEventCallback* callback
     mSensorInfo.maxRange = data.max_range * data.scale;
     mSensorInfo.power = 0;
     mIioData = data;
-    if (data.provisional_latitude7320_profile) {
-        const auto mapping = latitude7320ProvisionalAxisMapping(data.name);
+    if (data.hid_profile) {
+        const auto mapping = hidProfileAxisMapping(data.name, data.rotation);
         mXMap = mapping.xMap;
         mYMap = mapping.yMap;
         mZMap = mapping.zMap;

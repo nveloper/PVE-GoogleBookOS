@@ -1,5 +1,12 @@
 # Experimental HID IIO Sensors sub-HAL
 
+**2026-12-29: Surface Pro 5 (2017).** Its sensors sit behind the same kind of Intel sensor hub, so the library treats it like
+the Latitude 7320 below (known by DMI vendor and SKU `Surface_Pro_1796` or `_1807`): same axes, same provisional ranges. New for
+both: a hub that has no rate yet (0 Hz) or less than 10 Hz is run at 10 Hz instead of being skipped. New for `SENSOR_ROTATION`
+in `gbos.cfg`: sensors that are mounted turned against the screen (`/vendor/etc/sensors/gbos_sensor_rotation`, written by the
+hook). The Surface uses the committed copy in `usb/surface/`; the Latitude still needs `GBOS_SENSOR_BUILD_INPUTS`. Tested with a
+pretend sensor hub in a virtual machine only ([docs/surface-pro-5.md](../../docs/surface-pro-5.md)), not on the hardware.
+
 **2026-11-17: gyroscope and ambient light added (Latitude 7320).** On the Latitude profile the
 `gyro_3d` device now gets the same treatment as the accelerometer: its own current
 `in_anglvel_sampling_frequency` as the only rate, a provisional ±2000 °/s range (no range
