@@ -99,6 +99,21 @@ tm_rotation_check() {
   fi
 }
 
+# Surface Pro 5, back to laptop use: Google's LaptopController fixes the rotation to landscape then, but a picture that stands on its
+# side stays so: nothing makes the window manager look again. "free" does, and it leaves the setting as it is (on). With auto-rotate
+# off the change of the user's rotation is enough.
+tm_landscape() {
+  [ "$TM_ROTATION" != 1 ] || return 0
+  _tries=0
+  while [ "$(cmd window fixed-to-user-rotation 2>/dev/null)" != default ]; do   # still a tablet for Android
+    _tries=$((_tries + 1))
+    [ "$_tries" -le 10 ] || { tm_log "rotation: Android is not back in laptop state after 10 s"; return 1; }
+    sleep 1
+  done
+  [ "$(settings --user current get system accelerometer_rotation 2>/dev/null)" = 1 ] || return 0
+  cmd window user-rotation free > /dev/null 2>&1 || tm_log "rotation: ERROR: cannot turn back to landscape"
+}
+
 # Surface Pro 5: auto-rotate on, once per user ($TM_STATE is on the data partition).
 tm_autorotate_once() {
   [ -n "$TM_COVER" ] || return 0
@@ -182,6 +197,7 @@ tm_apply_mode() {
   _what=SW_TABLET_MODE; [ -z "$TM_COVER" ] || _what=cover
   tm_log "switch: $_what=$_st (was ${_last:-unset}, $1); device_state: $(tm_device_state)"
   case "$_st" in 1|folded) tm_keyboard_tablet ;; *) tm_keyboard_laptop ;; esac
+  case "$_last-$_st" in detached-attached|folded-attached) tm_landscape ;; esac
   return 0
 }
 
@@ -190,6 +206,7 @@ tm_after_event() {
   tm_apply_mode "$1"
   for _d in 1 2 3; do
     sleep "$_d"
+    tm_apply_mode "$1 +${_d}s"   # the switch may have moved again; nobody listens to it here
     tm_rotation_check "$1 +${_d}s"
   done
 }

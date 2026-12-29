@@ -173,6 +173,45 @@ ime_after() {
 ime_after detached 0; ime_after folded 1; ime_after attached 0; ime_after folded 1; ime_after detached 0; ime_after attached 0
 grep -q 'switch: cover=folded (was detached, test)' "$T/tablet-mode.txt" || fail "Surface: change not logged"
 
+# Back to laptop use: once Android has left tablet state, "user-rotation free" turns the picture to landscape. Not when auto-rotate is
+# off (it would turn it on), not at the start, not between the two tablet states, not with ROTATION=1.
+echo 1 > "$T/auto"
+settings() {
+  case "$*" in
+    "--user current get system accelerometer_rotation") cat "$T/auto" ;;
+    "--user current get"*) echo 0 ;;
+  esac
+}
+cmd() {
+  case "$*" in
+    "window fixed-to-user-rotation") if [ "$(cat "$T/late")" = 0 ]; then echo default; else echo $(($(cat "$T/late") - 1)) > "$T/late"; echo disabled; fi ;;
+    "window user-rotation free") echo "free $(cat "$T/late")" >> "$T/cmd.log" ;;
+  esac
+}
+sleep() { :; }
+landscape_after() { # LATE STATE...: Android says "tablet" LATE more times
+  rm -f "$T/run/mode"; : > "$T/cmd.log"; echo "$1" > "$T/late"; shift
+  for w in "$@"; do echo "$w" > "$TM_COVER"; tm_apply_mode test || :; done
+  tr '\n' ' ' < "$T/cmd.log"
+}
+TM_ROTATION=0
+[ "$(landscape_after 2 detached attached)" = "free 0 " ] || fail "landscape: not turned back after detached"
+[ "$(landscape_after 0 folded attached)" = "free 0 " ] || fail "landscape: not turned back after folded"
+[ -z "$(landscape_after 0 attached folded detached)" ] || fail "landscape: turned back without a change to laptop use"
+: > "$T/tablet-mode.txt"
+[ -z "$(landscape_after 99 detached attached)" ] || fail "landscape: turned back while Android is in tablet state"
+grep -q 'not back in laptop state' "$T/tablet-mode.txt" || fail "landscape: giving up not logged"
+echo 0 > "$T/auto"
+[ -z "$(landscape_after 0 detached attached)" ] || fail "landscape: auto-rotate would be turned on"
+echo 1 > "$T/auto"; TM_ROTATION=1
+[ -z "$(landscape_after 0 detached attached)" ] || fail "landscape: turned back with ROTATION=1"
+# The switch moves again while the last change is worked on.
+TM_ROTATION=0; rm -f "$T/run/mode"; echo 0 > "$T/late"; echo folded > "$TM_COVER"
+sleep() { echo attached > "$TM_COVER"; }
+tm_after_event test || :
+[ "$(cat "$T/run/mode")" = attached ] || fail "a change during tm_after_event is lost"
+unset -f sleep
+
 # Auto-rotate: on once per user, then the user's.
 TM_USER=0
 cmd() { [ "$*" = "activity get-current-user" ] && echo "$TM_USER"; }
