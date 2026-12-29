@@ -45,6 +45,11 @@ STEPS = [
     ("taken off again", "cover off", 4, "detached", 1),
     ("attached closed", "lid closed;cover closed", 3, "attached", 0),
     ("moved unnoticed, then opened", "cover flat unnoticed;SLEEP 0.3;lid open", 3, "attached", 0),
+    ("closed again", "cover closed;SLEEP 0.3;lid closed", 2, "attached", 0),
+    ("moves while it is asked", "cover flat when asked;lid open", 3, "attached", 0),
+    ("opened slowly", "cover closed;SLEEP 0.3;lid closed;SLEEP 1;lid open", 3, "attached", 0),
+    ("all the way around", "cover folded unnoticed", 3, "folded", 1),
+    ("back", "cover flat", 2, "attached", 0),
 ]
 
 
@@ -148,7 +153,8 @@ def main():
     heard = re.search(r"^HEARD (\S+) (\d+)", out, re.M)
     check("the cover's switch is taken", bool(heard) and heard[2] == "0", heard and heard[0])
     changes = re.findall(r" (detached|folded|attached): (?:tablet|laptop)$", out[out.find("LOG switch"):], re.M)
-    want = ["detached", "attached", "folded", "attached", "detached", "folded", "detached", "attached", "folded"]
+    want = ["detached", "attached", "folded", "attached", "detached", "folded", "detached", "attached", "folded", "attached",
+            "folded"]
     check("no other changes", changes == want, " ".join(changes))
     check("this machine is known", "PROFILE 1" in out)
     for sensor, scale in (("accel_3d", 0.00980665), ("gyro_3d", 0.0001745)):

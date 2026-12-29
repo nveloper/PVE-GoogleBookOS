@@ -6,6 +6,7 @@
 //     accel X Y Z                 what the accelerometer measures, in mg, HID sign (lying on its back: 0 0 -1000)
 //     cover flat|folded|closed    the cover's position; attaches it when it is not there
 //     cover ... unnoticed         the same, but it does not tell the machine; it only answers when asked
+//     cover ... when asked        it moves while the machine asks: it tells the new position, then the answer with the old one comes
 //     cover off                   the cover is taken off
 //     lid open|closed
 //   fake_surface_hid switches     print every lid and tablet mode switch: "SW NAME lid|tablet 0|1"
@@ -58,7 +59,7 @@ static const unsigned char hub_rd[] = {
 
 struct sensor { unsigned char reporting, power; unsigned interval; long long next; };
 static struct sensor sensors[4];   // by report id
-static int accel[3] = {0, 0, -1000}, position = 0x22;
+static int accel[3] = {0, 0, -1000}, position = 0x22, next_position = -1;
 static int dev = AT_FDCWD;   // /dev, held open: a program started before the change to Android's root no longer finds it by name
 
 static void send_uhid(int fd, struct uhid_event *e) {
@@ -96,7 +97,9 @@ static void serve(int fd) {
       r.type = UHID_GET_REPORT_REPLY;
       r.u.get_report_reply.id = e.u.get_report.id;
       if (e.u.get_report.rnum == 0x20) {
-        r.u.get_report_reply.data[0] = 0x20; r.u.get_report_reply.data[1] = position;
+        int now = position;
+        if (next_position >= 0) { position = next_position; next_position = -1; input(fd, (unsigned char[]){0x20, position}, 2); }
+        r.u.get_report_reply.data[0] = 0x20; r.u.get_report_reply.data[1] = now;
         r.u.get_report_reply.size = 2;
       } else if (e.u.get_report.rnum >= 1 && e.u.get_report.rnum <= 3 && e.u.get_report.rtype == UHID_FEATURE_REPORT) {
         r.u.get_report_reply.size = feature(e.u.get_report.rnum, r.u.get_report_reply.data);
@@ -177,7 +180,9 @@ static void run(const char *fifo) {
         if (cover >= 0) close(cover);
         cover = -1;
       } else if (!strncmp(line, "cover ", 6)) {
-        position = !strncmp(line + 6, "flat", 4) ? 0x22 : !strncmp(line + 6, "folded", 6) ? 0x33 : 0x13;
+        int p = !strncmp(line + 6, "flat", 4) ? 0x22 : !strncmp(line + 6, "folded", 6) ? 0x33 : 0x13;
+        if (strstr(line, "when asked")) { next_position = p; continue; }
+        position = p;
         if (cover < 0) cover = create("Microsoft Surface Type Cover", BUS_USB, 0x045e, 0x09c0, cover_rd, sizeof cover_rd);
         else if (!strstr(line, "unnoticed")) input(cover, (unsigned char[]){0x20, position}, 2);
       } else {

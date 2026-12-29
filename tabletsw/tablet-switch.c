@@ -6,7 +6,7 @@
 // (landscape only) otherwise. On these machines the only such switch is inside the Type Cover, and it covers less than it seems:
 //   cover detached      the switch disappears with the cover, so Android stays in laptop state;
 //   cover folded back   on (kernel/surface_patch/0003-surface-typecover.patch; only the 2017 cover, 045e:09c0, has it);
-//   cover closed        on too, which keeps Android from ever seeing the lid as closed (DesktopDeviceStateProvider ignores the lid
+//   cover closed        on too (although the cover itself knows the difference), which keeps Android from ever seeing the lid as closed (DesktopDeviceStateProvider ignores the lid
 //                       in tablet mode).
 // This program creates its own switch, on while no cover is attached or the cover is folded back. Android ignores the cover's
 // (usb/hook.sh adds it to excluded-input-devices.xml; EVIOCGRAB here is for a cover with another name), so it sees one source. A closed
@@ -14,7 +14,8 @@
 //
 // The cover's switch only learns of movements. The position in which the cover is attached is lost: the driver asks for it while it is
 // still starting, and the kernel drops the answer (hid_input_report: -EBUSY). So this program asks again (hidraw) and corrects the
-// switch, after the cover appeared and when the lid opens: the cover may have moved while the machine slept.
+// switch, after the cover appeared and when the lid opens: the cover may have moved while the machine slept. It also asks when the
+// switch moves, to tell closed from folded back: the lid opens a little before the cover's keys are up.
 //
 // STATE_FILE gets one word, for usb/tablet_mode.sh: "detached", "folded" or "attached". Logs to stdout.
 // Everything is event driven: inotify for devices that come and go, poll for the two switches.
@@ -42,6 +43,10 @@
 #define DELAY_DETACHED 2000
 #define DELAY_FOLDED 700
 #define DELAY_LAPTOP 150
+#define ASK_AGAIN 1000   // while the cover says that it is closed and the lid says open
+
+#define POSITION_KEYS_UP 0x22   // as in the driver; others: 0x33 folded back, 0x43 the same upside down
+#define POSITION_CLOSED 0x13
 
 enum { DETACHED, FOLDED, ATTACHED };
 static const char *const state_name[] = {"detached", "folded", "attached"};
@@ -127,6 +132,7 @@ struct sw { int fd, code; char node[NAME_MAX + 1]; };   // the switches in use: 
 static struct sw sws[MAXSW];
 static int nsw;
 static int attached;
+static int position;   // the cover's last answer, or -1
 
 static int switch_on(int fd, int code) {
   unsigned long bits[SW_CNT / (8 * sizeof(long)) + 1] = {0};
@@ -145,16 +151,19 @@ static int any_on(int code) {
 }
 
 // Ask the cover for its position and correct its switch (see the top). Writing works although it is grabbed: by this very fd.
-static void ask_position(const struct sw *s) {
+// tries: how often to look for the hidraw node, which comes a little later than the switch's.
+static void ask_position(const struct sw *s, int tries) {
   char path[PATH_MAX], raw[NAME_MAX + 1] = "";
   unsigned char rd[HID_MAX_DESCRIPTOR_SIZE], b[256];
   int bit, id, fd = -1, n = 0;
+  position = -1;
   snprintf(path, sizeof path, "/sys/class/input/%s/device/device/report_descriptor", s->node);
   FILE *f = fopen(path, "r");
   if (f) { n = fread(rd, 1, sizeof rd, f); fclose(f); }
+  if (!n && tries == 1) return;   // the cover is being taken off
   if ((id = find_position(rd, n, &bit)) < 0 || bit / 8 + 2 >= (int)sizeof b) { log_("%s: no position in the descriptor (%d bytes)", s->node, n); return; }
   snprintf(path, sizeof path, "/sys/class/input/%s/device/device/hidraw", s->node);
-  for (int i = 0; i < 10 && fd < 0; i++) {   // the node comes a little later than the switch's
+  for (int i = 0; i < tries && fd < 0; i++) {
     if (i) usleep(100 * 1000);
     DIR *dir = opendir(path);
     for (struct dirent *e; dir && (e = readdir(dir));) if (!strncmp(e->d_name, "hidraw", 6)) snprintf(raw, sizeof raw, "%s", e->d_name);
@@ -164,20 +173,27 @@ static void ask_position(const struct sw *s) {
     snprintf(node, sizeof node, "/dev/%s", raw);
     fd = open(node, O_RDWR | O_CLOEXEC);
   }
-  memset(b, 0, sizeof b);
-  b[0] = id;
-  n = fd < 0 ? -1 : ioctl(fd, HIDIOCGINPUT(sizeof b), b);
-  if (n < bit / 8 + 2) log_("cannot ask the cover for its position (%s): %s", *raw ? raw : "no hidraw", n < 0 ? strerror(errno) : "short answer");
+  // Again after each correction: a cover that moved while it answered has told the driver the new position already.
+  for (int i = 0; i < 5; i++) {
+    memset(b, 0, sizeof b);
+    b[0] = id;
+    n = fd < 0 ? -1 : ioctl(fd, HIDIOCGINPUT(sizeof b), b);
+    if (n < bit / 8 + 2) {
+      log_("cannot ask the cover for its position (%s): %s", *raw ? raw : "no hidraw", n < 0 ? strerror(errno) : "short answer");
+      position = -1;
+      break;
+    }
+    position = (b[1 + bit / 8] | b[2 + bit / 8] << 8) >> bit % 8 & 0xff;
+    int on = position != POSITION_KEYS_UP;
+    if (switch_on(s->fd, SW_TABLET_MODE) == on) break;
+    struct input_event ev[2];
+    memset(ev, 0, sizeof ev);
+    ev[0].type = EV_SW; ev[0].code = SW_TABLET_MODE; ev[0].value = on;
+    ev[1].type = EV_SYN;
+    if (write(s->fd, ev, sizeof ev) != sizeof ev) { log_("cannot correct the cover's switch: %s", strerror(errno)); break; }
+    log_("the cover says 0x%02x: its switch corrected to %d", position, on);
+  }
   if (fd >= 0) close(fd);
-  if (n < bit / 8 + 2) return;
-  int position = (b[1 + bit / 8] | b[2 + bit / 8] << 8) >> bit % 8 & 0xff, on = position != 0x22;
-  if (switch_on(s->fd, SW_TABLET_MODE) == on) return;
-  struct input_event ev[2];
-  memset(ev, 0, sizeof ev);
-  ev[0].type = EV_SW; ev[0].code = SW_TABLET_MODE; ev[0].value = on;
-  ev[1].type = EV_SYN;
-  if (write(s->fd, ev, sizeof ev) != sizeof ev) log_("cannot correct the cover's switch: %s", strerror(errno));
-  log_("the cover says 0x%02x: its switch corrected to %d", position, on);
 }
 
 static void drop(int i) {
@@ -217,7 +233,7 @@ static void scan(void) {
     sws[nsw].code = code;
     sws[nsw++].fd = fd;
     log_("watching %s: %s (%s)", e->d_name, code == SW_LID ? "lid" : "cover folded or closed", name);
-    if (code == SW_TABLET_MODE) ask_position(&sws[nsw - 1]);
+    if (code == SW_TABLET_MODE) ask_position(&sws[nsw - 1], 10);
   }
   closedir(dir);
   if (found && !attached) log_("cover there: %s", seen);
@@ -266,21 +282,25 @@ int main(int argc, char **argv) {
   scan();
   if (!attached) log_("no cover");
   for (;;) {
-    if (decide(&d, attached, any_on(SW_TABLET_MODE), any_on(SW_LID), now_ms(), &wait_ms)) report(out, file, d.current);
+    int on = any_on(SW_TABLET_MODE), lid = any_on(SW_LID), closed = on && position == POSITION_CLOSED;
+    if (decide(&d, attached, on && !closed, lid, now_ms(), &wait_ms)) report(out, file, d.current);
+    int again = closed && !lid;
+    if (again && (wait_ms < 0 || wait_ms > ASK_AGAIN)) wait_ms = ASK_AGAIN;
     struct pollfd p[MAXSW + 1] = {{.fd = ino, .events = POLLIN}};
     for (int i = 0; i < nsw; i++) p[i + 1] = (struct pollfd){.fd = sws[i].fd, .events = POLLIN};
     int n = nsw;
-    if (poll(p, n + 1, wait_ms) < 0 && errno != EINTR) { log_("poll: %s", strerror(errno)); return 1; }
-    int rescan = p[0].revents != 0, opened = 0;
+    int ready = poll(p, n + 1, wait_ms);
+    if (ready < 0 && errno != EINTR) { log_("poll: %s", strerror(errno)); return 1; }
+    int rescan = p[0].revents != 0, ask = again && ready == 0;
     char buf[4096];
     for (int i = 0; i < n; i++) {
       if (!p[i + 1].revents) continue;
       ssize_t r;
       while ((r = read(p[i + 1].fd, buf, sizeof buf)) > 0) {}
       if ((r < 0 && errno != EAGAIN) || p[i + 1].revents & (POLLHUP | POLLERR)) rescan = 1;
-      else if (sws[i].code == SW_LID && !switch_on(sws[i].fd, SW_LID)) opened = 1;
+      else if (sws[i].code == SW_TABLET_MODE || !switch_on(sws[i].fd, SW_LID)) ask = 1;
     }
-    for (int i = 0; opened && i < nsw; i++) if (sws[i].code == SW_TABLET_MODE) ask_position(&sws[i]);
+    for (int i = 0; ask && !rescan && i < nsw; i++) if (sws[i].code == SW_TABLET_MODE) ask_position(&sws[i], 1);
     if (rescan) {
       usleep(100 * 1000);   // a cover is several input devices; let them all come
       while (read(ino, buf, sizeof buf) > 0) {}
